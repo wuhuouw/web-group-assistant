@@ -1,0 +1,119 @@
+{
+  "SchemaVersion": 1,
+  "ProfileName": "网页群组任务示例",
+  "Browser": {
+    "Executable": "auto",
+    "TargetGroupId": "00000000",
+    "StartupUrl": "https://example.invalid/group/00000000/topics",
+    "GroupUrlTemplate": "https://example.invalid/group/{0}/topics",
+    "TargetUrlPattern": "^https?://[^/]+/group/\\d+/",
+    "TargetWindowTitleContains": "",
+    "WindowClassName": "Chrome_WidgetWin_1",
+    "MaximizeTargetWindow": true,
+    "ResetZoomBeforeNavigation": true,
+    "AddressBarAutomationId": "address_bar",
+    "PageLoadTimeoutSeconds": 25
+  },
+  "Captcha": {
+    "Mode": "External",
+    "RecognizerWindowTitleContains": "识图",
+    "RecognizerWindowClassName": "Chrome_WidgetWin_1",
+    "RecognizerChatUrl": "https://example.invalid/recognizer",
+    "AutoOpenRecognizer": false,
+    "TimeoutSeconds": 30,
+    "AfterPasteWaitMilliseconds": 2500,
+    "InputXPercent": 50,
+    "InputYPercent": 88,
+    "ManualFallback": true,
+    "MaxAttempts": 0,
+    "CaptchaImageAutomationId": "captcha_image",
+    "CaptchaInputAutomationId": "captcha_input",
+    "SubmitButtonAutomationId": "submit_button",
+    "ErrorAutomationId": "form_error"
+  },
+  "Posting": {
+    "FormTitle": "发布回复",
+    "FormEditorOffsetX": 500,
+    "FormEditorOffsetY": 260,
+    "OutcomeTimeoutSeconds": 30,
+    "MinimumCommentLength": 10,
+    "CommentIntervalSeconds": 30,
+    "FailedRetryIntervalSeconds": 35
+  },
+  "CommentLibrary": {
+    "Path": "Config\\comments.txt",
+    "RecentWindowSize": 2
+  },
+  "Safety": {
+    "SkipCompleted": true,
+    "StopOnUncertainComment": false
+  },
+  "Resilience": {
+    "ContinueAfterStepFailure": true,
+    "ResumeIncompleteRun": true,
+    "MaxCommentAttempts": 3,
+    "DeferredPasses": 2,
+    "DeferredRetryDelayMinSeconds": 35,
+    "DeferredRetryDelayMaxSeconds": 60,
+    "CommentIntervalMinSeconds": 50,
+    "CommentIntervalMaxSeconds": 90,
+    "FailedRetryMinSeconds": 35,
+    "FailedRetryMaxSeconds": 90,
+    "EnableIdleActivity": true,
+    "IdleActivityMinSeconds": 2,
+    "IdleActivityMaxSeconds": 8,
+    "IdleActivityPauseMinSeconds": 8,
+    "IdleActivityPauseMaxSeconds": 16,
+    "GroupStartAttempts": 3
+  },
+  "Groups": [
+    {
+      "Name": "示例群组",
+      "GroupId": "00000000",
+      "StartUrl": "https://example.invalid/group/00000000/topics",
+      "Workflow": [
+        {
+          "Type": "Course",
+          "Title": "示例课程",
+          "Url": "https://example.invalid/group/00000000/course/1001",
+          "DwellSeconds": 10
+        },
+        {
+          "Type": "Topic",
+          "Title": "示例话题",
+          "Url": "https://example.invalid/group/00000000/topics/2001-1",
+          "Like": true,
+          "Comment": "",
+          "UseCommentLibrary": true
+        },
+        {
+          "Type": "CreateTopic",
+          "Title": "",
+          "Content": "",
+          "UseTitleLibrary": true,
+          "UseContentLibrary": true
+        }
+      ]
+    }
+  ],
+  "Control": {
+    "EscDoublePressMilliseconds": 1000
+  },
+  "TopicCreation": {
+    "BodyAutomationId": "topic_body_frame",
+    "AgreementAutomationId": "agreement-checkbox",
+    "CaptchaImageAutomationId": "topic_captcha_image",
+    "CaptchaInputAutomationId": "captcha_input",
+    "SubmitButtonAutomationId": "topic_submit_button",
+    "RepeatEveryRun": true,
+    "RetryUncertain": true,
+    "MaxAttempts": 5,
+    "FailedRetryMinSeconds": 35,
+    "FailedRetryMaxSeconds": 90,
+    "OutcomeTimeoutSeconds": 30
+  },
+  "TopicTitleLibrary": {
+    "Path": "Config\\titles.txt",
+    "RecentWindowSize": 2
+  }
+}

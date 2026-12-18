@@ -1,0 +1,12 @@
+# Private user configuration
+/Config/task.json
+/Config/comments.txt
+/Config/titles.txt
+
+# Runtime records and screenshots
+/Records/*
+!/Records/.gitkeep
+
+# Temporary files
+*.tmp
+*.log
