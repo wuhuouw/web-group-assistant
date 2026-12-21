@@ -1279,7 +1279,7 @@ function Test-PointHitsElement {
             (New-Object System.Windows.Point $X, $Y)
         )
         $current = $hit
-        for ($level = 0; $level -lt 8 -and $null -ne $current; $level++) {
+        for ($level = 0; $level -lt 12 -and $null -ne $current; $level++) {
             $currentId = $current.GetRuntimeId() -join ','
             if ($currentId -eq $targetId) {
                 return $true
@@ -1303,6 +1303,27 @@ function Click-Element {
     $handle = [IntPtr]$Window.Current.NativeWindowHandle
     for ($attempt = 1; $attempt -le 120; $attempt++) {
         Activate-Window -Window $Window
+        try {
+            $controlType = $Element.Current.ControlType
+            if ($controlType -eq [System.Windows.Automation.ControlType]::Edit -or
+                $controlType -eq [System.Windows.Automation.ControlType]::Document -or
+                $controlType -eq [System.Windows.Automation.ControlType]::ComboBox) {
+                $Element.SetFocus()
+                Start-Sleep -Milliseconds 200
+                return
+            }
+            $invokePattern = $null
+            if ($Element.TryGetCurrentPattern(
+                [System.Windows.Automation.InvokePattern]::Pattern,
+                [ref]$invokePattern
+            )) {
+                $invokePattern.Invoke()
+                Start-Sleep -Milliseconds 200
+                return
+            }
+        }
+        catch {
+        }
         $rectangle = $Element.Current.BoundingRectangle
         if (-not $rectangle.IsEmpty -and $rectangle.Width -ge 1 -and $rectangle.Height -ge 1) {
             $xFractions = @(0.50, 0.20, 0.80, 0.08, 0.12, 0.30, 0.70, 0.92)
@@ -1320,7 +1341,7 @@ function Click-Element {
                 }
             }
         }
-        if ($attempt -eq 1 -or ($attempt % 20) -eq 0) {
+        if ($attempt -eq 1 -or ($attempt % 60) -eq 0) {
             Write-RunLog -Level WARN -Action mouse -Message '控件点击受到鼠标移动或窗口切换干扰，正在重新定位并重试。'
         }
         Wait-WithControl -Milliseconds 250
@@ -2678,6 +2699,9 @@ function Run-LikeAction {
     Test-UserControl
     $url = [string](Get-ConfigValue $Step 'Url')
     $title = [string](Get-ConfigValue $Step 'Title' $url)
+    $posting = Get-ConfigValue $script:Config 'Posting' @{}
+    $likePattern = [string](Get-ConfigValue $posting 'LikeButtonPattern' '^\s*点赞\s*[（(]?\d*[)）]?\s*$')
+    $duplicateLikeText = [string](Get-ConfigValue $posting 'DuplicateLikeText' '请勿重复点赞')
     if ([bool](Get-ConfigValue (Get-ConfigValue $script:Config 'Safety' @{}) 'SkipCompleted' $true) -and
         (Test-LikeCompleted -Url $url)) {
         Write-RunLog -Action like -Message "话题《$title》已完成过点赞，按完成记录跳过。"
@@ -2689,9 +2713,10 @@ function Run-LikeAction {
         Wait-WithControl -Milliseconds 350
         Close-TransientOverlays -Window $window
     }
-    $likeMatch = Find-NamedElement -Window $window -Pattern '^\s*点赞\s*[（(]?\d*[)）]?\s*$' | Select-Object -First 1
+    $likeMatch = Find-NamedElement -Window $window -Pattern $likePattern | Select-Object -First 1
     if ($null -eq $likeMatch) {
-        throw "话题《$title》未找到点赞控件。"
+        Write-RunLog -Level WARN -Action like -Message "话题《$title》未找到点赞控件，跳过点赞并继续评论。"
+        return 'MissingLike'
     }
     $before = 0
     if ($likeMatch.Name -match '(\d+)') {
@@ -2706,14 +2731,15 @@ function Run-LikeAction {
         return 'AlreadyLikedPage'
     }
     Close-TransientOverlays -Window $window
-    $likeMatch = Find-NamedElement -Window $window -Pattern '^\s*点赞\s*[（(]?\d*[)）]?\s*$' | Select-Object -First 1
+    $likeMatch = Find-NamedElement -Window $window -Pattern $likePattern | Select-Object -First 1
     if ($null -eq $likeMatch) {
-        throw "话题《$title》关闭遮罩后未找到点赞控件。"
+        Write-RunLog -Level WARN -Action like -Message "话题《$title》关闭遮罩后仍未找到点赞控件，跳过点赞并继续评论。"
+        return 'MissingLike'
     }
     Write-RunLog -Action like -Message "点击话题《$title》的点赞按钮，当前计数 $before。"
     [void](Invoke-ElementOrAncestor -Window $window -Element $likeMatch.Element)
     Wait-WithControl -Milliseconds 1400
-    $afterMatch = Find-NamedElement -Window $window -Pattern '^\s*点赞\s*[（(]?\d*[)）]?\s*$' | Select-Object -First 1
+    $afterMatch = Find-NamedElement -Window $window -Pattern $likePattern | Select-Object -First 1
     $after = $before
     if ($null -ne $afterMatch -and $afterMatch.Name -match '(\d+)') {
         $after = [int]$Matches[1]
@@ -2728,7 +2754,7 @@ function Run-LikeAction {
         return 'NewLike'
     }
     Close-TransientOverlays -Window $window
-    $afterMatch = Find-NamedElement -Window $window -Pattern '^\s*点赞\s*[（(]?\d*[)）]?\s*$' | Select-Object -First 1
+    $afterMatch = Find-NamedElement -Window $window -Pattern $likePattern | Select-Object -First 1
     if ($null -ne $afterMatch -and (Test-ElementAppearsOrange -Element $afterMatch.Element)) {
         Set-LikeCompleted -Url $url
         Write-RunLog -Level SUCCESS -Action like -Message "话题《$title》已处于已点赞状态，已记录为完成并继续。" -Data @{
@@ -2738,14 +2764,15 @@ function Run-LikeAction {
         }
         return 'AlreadyLikedPage'
     }
-    $alert = Find-NamedElement -Window $window -Pattern '请勿重复点赞' -AllowOffscreen | Select-Object -First 1
+    $alert = Find-NamedElement -Window $window -Pattern $duplicateLikeText -AllowOffscreen | Select-Object -First 1
     if ($null -ne $alert) {
         [NativeUi]::KeyTap(0x0D)
         Set-LikeCompleted -Url $url
         Write-RunLog -Action like -Message "话题《$title》此前已点赞，已关闭重复点赞提示。"
         return 'AlreadyLikedPage'
     }
-    throw "话题《$title》点赞后计数未变化，且未识别到已完成状态。"
+    Write-RunLog -Level WARN -Action like -Message "话题《$title》点赞后计数未变化，无法确认点赞状态；继续执行评论并稍后补赞。"
+    return 'UncertainLike'
 }
 
 function Invoke-ReplacementLikes {
@@ -2756,7 +2783,7 @@ function Invoke-ReplacementLikes {
     if ($Needed -le 0) {
         return
     }
-    Write-RunLog -Action like -Message "群组 [$($Group.Name)] 有 $Needed 个目标话题此前已点赞，开始寻找同群组的未点赞话题补足。" -Data @{
+    Write-RunLog -Action like -Message "群组 [$($Group.Name)] 有 $Needed 个点赞未新增或无法确认，开始寻找同群组的未点赞话题补足。" -Data @{
         groupId = [string]$Group.GroupId
         needed  = $Needed
     }
@@ -3152,12 +3179,7 @@ function Set-CreateTopicFieldText {
         [Parameter(Mandatory = $true)]$Element,
         [Parameter(Mandatory = $true)][string]$Text
     )
-    Click-Element -Window $Window -Element $Element
-    [NativeUi]::CtrlKey(0x41)
-    [NativeUi]::KeyTap(0x08)
-    [System.Windows.Forms.Clipboard]::SetText($Text)
-    [NativeUi]::CtrlKey(0x56)
-    Wait-WithControl -Milliseconds 250
+    Set-ElementTextSafely -Element $Element -Text $Text
 }
 
 function Get-CurrentTopicCreateUrl {
@@ -3396,7 +3418,16 @@ function Invoke-WorkflowStep {
             [void](Navigate-Target -Url $url)
             $likeResult = ''
             if ([bool](Get-ConfigValue $Step 'Like' $false)) {
-                $likeResult = Run-LikeAction -Step $Step
+                try {
+                    $likeResult = Run-LikeAction -Step $Step
+                }
+                catch {
+                    if (Test-UserAbortException -ErrorRecord $_) {
+                        throw
+                    }
+                    Write-RunLog -Level WARN -Action like -Message "话题《$title》点赞操作异常，但不阻断评论：$($_.Exception.Message)"
+                    $likeResult = 'FailedLike'
+                }
             }
             $comment = [string](Get-ConfigValue $Step 'Comment' '')
             if ($comment -or [bool](Get-ConfigValue $Step 'UseCommentLibrary' $false)) {
@@ -3571,7 +3602,7 @@ function Run-Workflow {
                     -StepKey $stepKey `
                     -PendingComment $pending
                 Set-WorkflowStepRecorded -Key $stepKey
-                if ($likeResult -in @('SkippedState', 'AlreadyLikedPage')) {
+                if ($likeResult -in @('SkippedState', 'AlreadyLikedPage', 'MissingLike', 'UncertainLike', 'FailedLike')) {
                     $replacementLikeCount++
                 }
             }
@@ -3620,7 +3651,7 @@ function Run-Workflow {
                         -StepKey $item.Key `
                         -PendingComment $pending
                     Set-WorkflowStepRecorded -Key $item.Key
-                    if ($likeResult -in @('SkippedState', 'AlreadyLikedPage')) {
+                    if ($likeResult -in @('SkippedState', 'AlreadyLikedPage', 'MissingLike', 'UncertainLike', 'FailedLike')) {
                         $replacementLikeCount++
                     }
                     Write-RunLog -Level SUCCESS -Action workflow -Message "延后步骤在复核第 $pass 轮完成。" -Data @{
