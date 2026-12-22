@@ -24,6 +24,7 @@
     "AutoOpenRecognizer": false,
     "TimeoutSeconds": 30,
     "AfterPasteWaitMilliseconds": 2500,
+    "RecognizerPrompt": "请只输出图片中的四个大写字母或数字，不要解释。",
     "InputXPercent": 50,
     "InputYPercent": 88,
     "ManualFallback": true,

@@ -1542,6 +1542,23 @@ function Invoke-ElementOrAncestor {
     return $true
 }
 
+function Test-WindowTitleMatchesHint {
+    param(
+        [string]$Title,
+        [string]$Hint
+    )
+    if (-not $Hint) {
+        return $false
+    }
+    foreach ($token in @($Hint -split '\|')) {
+        $cleanToken = $token.Trim()
+        if ($cleanToken -and $Title -like "*$cleanToken*") {
+            return $true
+        }
+    }
+    return $false
+}
+
 function Find-TargetWindow {
     $browser = Get-ConfigValue $script:Config 'Browser' @{}
     $captcha = Get-ConfigValue $script:Config 'Captcha' @{}
@@ -1557,7 +1574,7 @@ function Find-TargetWindow {
                 continue
             }
             $name = [string]$window.Current.Name
-            if ($recognizerHint -and $name -like "*$recognizerHint*") {
+            if (Test-WindowTitleMatchesHint -Title $name -Hint $recognizerHint) {
                 continue
             }
             $address = Get-WindowAddress -Window $window
@@ -1578,21 +1595,35 @@ function Find-RecognizerWindow {
     $captcha = Get-ConfigValue $script:Config 'Captcha' @{}
     $hint = [string](Get-ConfigValue $captcha 'RecognizerWindowTitleContains' '识图')
     $windowClass = [string](Get-ConfigValue $captcha 'RecognizerWindowClassName' 'Chrome_WidgetWin_1')
+    $matches = @()
     foreach ($window in Get-DesktopChildren) {
         try {
             if ($window.Current.ClassName -ne $windowClass -or
                 $window.Current.IsOffscreen) {
                 continue
             }
-            if ([string]$window.Current.Name -like "*$hint*") {
+            if (Test-WindowTitleMatchesHint -Title ([string]$window.Current.Name) -Hint $hint) {
                 $rectangle = $window.Current.BoundingRectangle
                 if ($rectangle.Width -gt 400 -and $rectangle.Height -gt 300) {
-                    return $window
+                    $matches += $window
                 }
             }
         }
         catch {
         }
+    }
+    if ($matches.Count -gt 0) {
+        $foregroundHandle = [NativeUi]::GetForegroundWindow()
+        foreach ($match in $matches) {
+            try {
+                if ([IntPtr]$match.Current.NativeWindowHandle -eq $foregroundHandle) {
+                    return $match
+                }
+            }
+            catch {
+            }
+        }
+        return $matches[0]
     }
     return $null
 }
@@ -1665,6 +1696,17 @@ function Ensure-TargetWindow {
 }
 
 function Ensure-RecognizerWindow {
+    if ($null -ne $script:RecognizerWindow) {
+        try {
+            $existingHandle = [IntPtr]$script:RecognizerWindow.Current.NativeWindowHandle
+            if ($existingHandle -ne [IntPtr]::Zero -and [NativeUi]::IsWindow($existingHandle)) {
+                return $script:RecognizerWindow
+            }
+        }
+        catch {
+            $script:RecognizerWindow = $null
+        }
+    }
     $window = Find-RecognizerWindow
     if ($null -eq $window) {
         $captcha = Get-ConfigValue $script:Config 'Captcha' @{}
@@ -2404,11 +2446,13 @@ function ConvertTo-CaptchaCode {
 function Focus-RecognizerInput {
     param([Parameter(Mandatory = $true)]$Window)
     $windowRect = $Window.Current.BoundingRectangle
+    $browser = Get-ConfigValue $script:Config 'Browser' @{}
+    $addressBarId = [string](Get-ConfigValue $browser 'AddressBarAutomationId' 'address_bar')
     $candidates = @()
     foreach ($edit in @(Get-Descendants -Root $Window -ControlType ([System.Windows.Automation.ControlType]::Edit))) {
         try {
             $rect = $edit.Current.BoundingRectangle
-            if ($edit.Current.AutomationId -ne 'address_bar' -and
+            if ($edit.Current.AutomationId -ne $addressBarId -and
                 -not $edit.Current.IsOffscreen -and
                 $rect.Width -gt 180 -and
                 $rect.Height -gt 15 -and
@@ -2416,6 +2460,7 @@ function Focus-RecognizerInput {
                 $candidates += [pscustomobject]@{
                     Element = $edit
                     Area    = $rect.Width * $rect.Height
+                    Y       = $rect.Y
                 }
             }
         }
@@ -2423,7 +2468,7 @@ function Focus-RecognizerInput {
         }
     }
     if ($candidates.Count -gt 0) {
-        $input = $candidates | Sort-Object Area | Select-Object -Last 1
+        $input = $candidates | Sort-Object Y -Descending | Select-Object -First 1
         Click-Element -Window $Window -Element $input.Element
         return
     }
@@ -2556,6 +2601,12 @@ function Get-CodeFromExternal {
     [NativeUi]::CtrlKey(0x56)
     $pasteWait = [int](Get-ConfigValue $captcha 'AfterPasteWaitMilliseconds' 2500)
     Wait-WithControl -Milliseconds $pasteWait
+    $recognizerPrompt = [string](Get-ConfigValue $captcha 'RecognizerPrompt' '请只输出图片中的四个大写字母或数字，不要解释。')
+    if ($recognizerPrompt) {
+        [System.Windows.Forms.Clipboard]::SetText($recognizerPrompt)
+        [NativeUi]::CtrlKey(0x56)
+        Wait-WithControl -Milliseconds 400
+    }
     [NativeUi]::KeyTap(0x0D)
     $timeout = [int](Get-ConfigValue $captcha 'TimeoutSeconds' 90)
     $deadline = (Get-Date).AddSeconds($timeout)
@@ -3032,7 +3083,12 @@ function Invoke-CaptchaRefresh {
     try {
         $captchaImage = Find-ElementById -Root $Window -AutomationId $imageId
         if ($null -ne $captchaImage) {
-            [void](Invoke-ElementOrAncestor -Window $Window -Element $captchaImage)
+            $rectangle = $captchaImage.Current.BoundingRectangle
+            if (-not $rectangle.IsEmpty) {
+                $x = [int]($rectangle.X + $rectangle.Width / 2)
+                $y = [int]($rectangle.Y + $rectangle.Height / 2)
+                Click-PointSafely -Window $Window -X $x -Y $y
+            }
             Wait-WithControl -Milliseconds 1000
         }
     }
@@ -3111,6 +3167,10 @@ function Run-CommentAction {
                 url       = $url
                 comment   = $comment
                 useLibrary = $useLibrary
+            }
+            $submittedAt = [string](Get-ConfigValue $PendingComment 'submittedAt' '')
+            if ($submittedAt.StartsWith((Get-Date -Format 'yyyy-MM-dd'))) {
+                return 'AlreadyPresentToday'
             }
             return 'AlreadyPresent'
         }
@@ -3497,6 +3557,22 @@ function Run-CreateTopicAction {
         }
         if ($lastFailure) {
             Write-RunLog -Level WARN -Action topic_submit_button -Message "新话题提交失败：$lastFailure"
+            try {
+                if ($null -ne $captchaElement) {
+                    $captchaRectangle = $captchaElement.Current.BoundingRectangle
+                    if (-not $captchaRectangle.IsEmpty) {
+                        $captchaX = [int]($captchaRectangle.X + $captchaRectangle.Width / 2)
+                        $captchaY = [int]($captchaRectangle.Y + $captchaRectangle.Height / 2)
+                        Click-PointSafely -Window $window -X $captchaX -Y $captchaY
+                    }
+                    Wait-WithControl -Milliseconds 1000
+                }
+            }
+            catch {
+                if ($_.Exception.Message -eq '__USER_ABORT__') {
+                    throw
+                }
+            }
             $retryDelay = Get-CreateTopicRetryDelaySeconds
             Write-RunLog -Action topic_submit_button -Message "随机等待 $retryDelay 秒后刷新验证码并重新提交。"
             Wait-WithIdleActivity `
@@ -3939,7 +4015,7 @@ function Invoke-WorkflowStep {
                     -Step $Step `
                     -StepKey $StepKey `
                     -PendingComment $PendingComment
-                if ($commentResult -eq 'NewComment') {
+                if ($commentResult -in @('NewComment', 'AlreadyPresentToday')) {
                     Set-DailyActivityCompleted -GroupId $groupId -Action 'comment'
                 }
             }
