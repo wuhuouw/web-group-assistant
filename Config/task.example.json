@@ -55,13 +55,13 @@
     "RecentWindowSize": 2
   },
   "Safety": {
-    "SkipCompleted": true,
+    "SkipCompleted": false,
     "StopOnUncertainComment": false,
-    "DailyActivityLimit": true
+    "DailyActivityLimit": false
   },
   "Resilience": {
     "ContinueAfterStepFailure": true,
-    "ResumeIncompleteRun": true,
+    "ResumeIncompleteRun": false,
     "MaxCommentAttempts": 3,
     "DeferredPasses": 2,
     "DeferredRetryDelayMinSeconds": 35,
