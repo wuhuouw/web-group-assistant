@@ -560,7 +560,18 @@ function Initialize-Config {
     }
     $script:Groups = @()
     $seenGroupIds = @{}
-    $supported = @('Course', 'Topic', 'CreateTopic', 'Wait')
+    $supported = @(
+        'Course',
+        'Topic',
+        'CreateTopic',
+        'DocumentPreview',
+        'DocumentDownload',
+        'ViewExam',
+        'ViewHomework',
+        'ViewNotice',
+        'ViewSurvey',
+        'Wait'
+    )
     $posting = Get-ConfigValue $script:Config 'Posting' @{}
     $minimum = [int](Get-ConfigValue $posting 'MinimumCommentLength' 10)
     foreach ($group in $groups) {
@@ -600,6 +611,16 @@ function Initialize-Config {
                 if (-not $useContentLibrary -and -not $topicContent) {
                     throw "群组 [$groupName] 的 CreateTopic [$topicTitle] 缺少正文。"
                 }
+            }
+            elseif ($type -in @(
+                'DocumentPreview',
+                'DocumentDownload',
+                'ViewExam',
+                'ViewHomework',
+                'ViewNotice',
+                'ViewSurvey'
+            )) {
+                # 这些任务使用当前群组的基础地址，不需要单独配置 Url。
             }
             else {
                 $url = [string](Get-ConfigValue $step 'Url' '')
@@ -749,6 +770,11 @@ function Get-DailyActivityEntry {
     $entries = @($script:State.dailyActivity.entries)
     foreach ($entry in $entries) {
         if ($null -ne $entry -and [string]$entry.groupId -eq $GroupId) {
+            foreach ($propertyName in @('previewDocument', 'downloadDocument', 'viewExam', 'viewHomework', 'viewNotice', 'viewSurvey')) {
+                if ($null -eq $entry.PSObject.Properties[$propertyName]) {
+                    $entry | Add-Member -NotePropertyName $propertyName -NotePropertyValue $false
+                }
+            }
             return $entry
         }
     }
@@ -761,6 +787,12 @@ function Get-DailyActivityEntry {
         like        = $false
         comment     = $false
         createTopic = $false
+        previewDocument  = $false
+        downloadDocument = $false
+        viewExam         = $false
+        viewHomework     = $false
+        viewNotice       = $false
+        viewSurvey       = $false
     }
     $entries += $entry
     $script:State.dailyActivity.entries = $entries
@@ -770,7 +802,7 @@ function Get-DailyActivityEntry {
 function Test-DailyActivityCompleted {
     param(
         [Parameter(Mandatory = $true)][string]$GroupId,
-        [Parameter(Mandatory = $true)][ValidateSet('course', 'like', 'comment', 'createTopic')][string]$Action
+        [Parameter(Mandatory = $true)][ValidateSet('course', 'like', 'comment', 'createTopic', 'previewDocument', 'downloadDocument', 'viewExam', 'viewHomework', 'viewNotice', 'viewSurvey')][string]$Action
     )
     $safety = Get-ConfigValue $script:Config 'Safety' @{}
     if (-not [bool](Get-ConfigValue $safety 'DailyActivityLimit' $true)) {
@@ -786,7 +818,7 @@ function Test-DailyActivityCompleted {
 function Set-DailyActivityCompleted {
     param(
         [Parameter(Mandatory = $true)][string]$GroupId,
-        [Parameter(Mandatory = $true)][ValidateSet('course', 'like', 'comment', 'createTopic')][string]$Action
+        [Parameter(Mandatory = $true)][ValidateSet('course', 'like', 'comment', 'createTopic', 'previewDocument', 'downloadDocument', 'viewExam', 'viewHomework', 'viewNotice', 'viewSurvey')][string]$Action
     )
     $safety = Get-ConfigValue $script:Config 'Safety' @{}
     if (-not [bool](Get-ConfigValue $safety 'DailyActivityLimit' $true)) {
@@ -3495,6 +3527,186 @@ function Run-CreateTopicAction {
     throw "新话题《$title》重试 $maxAttempts 次后仍未成功：$lastFailure"
 }
 
+function Find-NamedActionMatch {
+    param(
+        [Parameter(Mandatory = $true)]$Window,
+        [Parameter(Mandatory = $true)][string]$Pattern
+    )
+    $actionMatches = @()
+    foreach ($controlType in @(
+        [System.Windows.Automation.ControlType]::Hyperlink,
+        [System.Windows.Automation.ControlType]::Button,
+        [System.Windows.Automation.ControlType]::Text
+    )) {
+        foreach ($element in @(Get-Descendants -Root $Window -ControlType $controlType)) {
+            try {
+                $name = ([string]$element.Current.Name).Trim()
+                if (-not $name -or $name -notmatch $Pattern) {
+                    continue
+                }
+                $rectangle = $element.Current.BoundingRectangle
+                $actionMatches += [pscustomobject]@{
+                    Element = $element
+                    Name    = $name
+                    Y       = $rectangle.Y
+                    X       = $rectangle.X
+                }
+            }
+            catch {
+            }
+        }
+    }
+    $ordered = @($actionMatches | Sort-Object Y, X)
+    if ($ordered.Count -eq 0) {
+        return $null
+    }
+    return $ordered[0]
+}
+
+function Find-FirstDocumentContentLink {
+    param([Parameter(Mandatory = $true)]$Window)
+    $windowRect = $Window.Current.BoundingRectangle
+    $candidates = @()
+    foreach ($controlType in @(
+        [System.Windows.Automation.ControlType]::Hyperlink,
+        [System.Windows.Automation.ControlType]::Button
+    )) {
+        foreach ($element in @(Get-Descendants -Root $Window -ControlType $controlType)) {
+            try {
+                $name = ([string]$element.Current.Name).Trim()
+                if ($name.Length -lt 4 -or $name.Length -gt 160) {
+                    continue
+                }
+                if ($name -match '首页|课程|话题|考试|作业|投票|公告|登录|注册|资料|成绩|小组|下载|返回') {
+                    continue
+                }
+                $rectangle = $element.Current.BoundingRectangle
+                if ($rectangle.IsEmpty -or $rectangle.Y -lt ($windowRect.Y + 140)) {
+                    continue
+                }
+                $candidates += [pscustomobject]@{
+                    Element = $element
+                    Name    = $name
+                    Y       = $rectangle.Y
+                    X       = $rectangle.X
+                }
+            }
+            catch {
+            }
+        }
+    }
+    $ordered = @($candidates | Sort-Object Y, X)
+    if ($ordered.Count -eq 0) {
+        return $null
+    }
+    return $ordered[0]
+}
+
+function Invoke-NamedAction {
+    param(
+        [Parameter(Mandatory = $true)]$Window,
+        [Parameter(Mandatory = $true)][string]$Pattern,
+        [Parameter(Mandatory = $true)][string]$Description
+    )
+    $match = @(Find-NamedActionMatch -Window $Window -Pattern $Pattern | Select-Object -First 1)[0]
+    if ($null -eq $match) {
+        throw "当前页面未找到 [$Description] 入口。"
+    }
+    [void](Invoke-ElementOrAncestor -Window $Window -Element $match.Element)
+    Wait-WithControl -Milliseconds 1400
+    Close-TransientOverlays -Window $Window
+}
+
+function Run-DocumentPreviewAction {
+    param([Parameter(Mandatory = $true)]$Group)
+    $baseUrl = Get-WebGroupBaseUrl -Url ([string]$Group.StartUrl) -GroupId ([string]$Group.GroupId)
+    [void](Navigate-Target -Url "$baseUrl/documents")
+    $window = Ensure-TargetWindow
+    Close-TransientOverlays -Window $window
+    Wait-WithControl -Milliseconds 1200
+    $posting = Get-ConfigValue $script:Config 'Posting' @{}
+    $pattern = [string](Get-ConfigValue $posting 'DocumentPreviewPattern' '预览|查看资料|打开资料')
+    $previewMatch = @(Find-NamedActionMatch -Window $window -Pattern $pattern | Select-Object -First 1)[0]
+    if ($null -eq $previewMatch) {
+        $previewMatch = Find-FirstDocumentContentLink -Window $window
+    }
+    if ($null -eq $previewMatch) {
+        throw '当前页面未找到学习资料内容入口。'
+    }
+    [void](Invoke-ElementOrAncestor -Window $window -Element $previewMatch.Element)
+    Wait-WithControl -Milliseconds 1400
+    Close-TransientOverlays -Window $window
+    Write-RunLog -Level SUCCESS -Action view -Message "群组 [$($Group.Name)] 已打开学习资料预览。"
+}
+
+function Run-DocumentDownloadAction {
+    param([Parameter(Mandatory = $true)]$Group)
+    $baseUrl = Get-WebGroupBaseUrl -Url ([string]$Group.StartUrl) -GroupId ([string]$Group.GroupId)
+    [void](Navigate-Target -Url "$baseUrl/documents")
+    $window = Ensure-TargetWindow
+    Close-TransientOverlays -Window $window
+    Wait-WithControl -Milliseconds 1200
+    $posting = Get-ConfigValue $script:Config 'Posting' @{}
+    $downloadPattern = [string](Get-ConfigValue $posting 'DocumentDownloadPattern' '下载')
+    $downloadMatch = Find-NamedActionMatch -Window $window -Pattern $downloadPattern
+    if ($null -eq $downloadMatch) {
+        $previewPattern = [string](Get-ConfigValue $posting 'DocumentPreviewPattern' '预览|查看资料|打开资料')
+        Invoke-NamedAction -Window $window -Pattern $previewPattern -Description '学习资料预览'
+        $window = Ensure-TargetWindow
+        $downloadMatch = Find-NamedActionMatch -Window $window -Pattern $downloadPattern
+    }
+    if ($null -eq $downloadMatch) {
+        throw '已打开资料页面，但未找到下载入口。'
+    }
+    [void](Invoke-ElementOrAncestor -Window $window -Element $downloadMatch.Element)
+    Wait-WithControl -Milliseconds 1600
+    Write-RunLog -Level SUCCESS -Action view -Message "群组 [$($Group.Name)] 已点击学习资料下载。"
+}
+
+function Run-ViewExamAction {
+    param([Parameter(Mandatory = $true)]$Group)
+    $baseUrl = Get-WebGroupBaseUrl -Url ([string]$Group.StartUrl) -GroupId ([string]$Group.GroupId)
+    [void](Navigate-Target -Url "$baseUrl/exams")
+    Wait-WithControl -Milliseconds 1200
+    Close-TransientOverlays -Window $script:TargetWindow
+    Write-RunLog -Level SUCCESS -Action view -Message "群组 [$($Group.Name)] 已查看在线考试列表。"
+}
+
+function Run-ViewHomeworkAction {
+    param([Parameter(Mandatory = $true)]$Group)
+    $baseUrl = Get-WebGroupBaseUrl -Url ([string]$Group.StartUrl) -GroupId ([string]$Group.GroupId)
+    [void](Navigate-Target -Url "$baseUrl/homeworks")
+    $window = Ensure-TargetWindow
+    Close-TransientOverlays -Window $window
+    Wait-WithControl -Milliseconds 1200
+    $posting = Get-ConfigValue $script:Config 'Posting' @{}
+    $pattern = [string](Get-ConfigValue $posting 'HomeworkOpenPattern' '进入作业|查看作业')
+    Invoke-NamedAction -Window $window -Pattern $pattern -Description '作业查看'
+    Write-RunLog -Level SUCCESS -Action view -Message "群组 [$($Group.Name)] 已查看作业详情。"
+}
+
+function Run-ViewNoticeAction {
+    param([Parameter(Mandatory = $true)]$Group)
+    $baseUrl = Get-WebGroupBaseUrl -Url ([string]$Group.StartUrl) -GroupId ([string]$Group.GroupId)
+    [void](Navigate-Target -Url "$baseUrl/notices")
+    Wait-WithControl -Milliseconds 1200
+    Close-TransientOverlays -Window $script:TargetWindow
+    Write-RunLog -Level SUCCESS -Action view -Message "群组 [$($Group.Name)] 已查看群组公告。"
+}
+
+function Run-ViewSurveyAction {
+    param([Parameter(Mandatory = $true)]$Group)
+    $baseUrl = Get-WebGroupBaseUrl -Url ([string]$Group.StartUrl) -GroupId ([string]$Group.GroupId)
+    [void](Navigate-Target -Url "$baseUrl/surveys")
+    $window = Ensure-TargetWindow
+    Close-TransientOverlays -Window $window
+    Wait-WithControl -Milliseconds 1200
+    $posting = Get-ConfigValue $script:Config 'Posting' @{}
+    $pattern = [string](Get-ConfigValue $posting 'SurveyOpenPattern' '进入投票|查看投票')
+    Invoke-NamedAction -Window $window -Pattern $pattern -Description '投票查看'
+    Write-RunLog -Level SUCCESS -Action view -Message "群组 [$($Group.Name)] 已查看课群投票详情。"
+}
+
 function Invoke-WorkflowStep {
     param(
         [Parameter(Mandatory = $true)]$Group,
@@ -3569,6 +3781,60 @@ function Invoke-WorkflowStep {
                 return 'DailyCompleted'
             }
             return [string]$createResult
+        }
+        'DocumentPreview' {
+            if (Test-DailyActivityCompleted -GroupId $groupId -Action 'previewDocument') {
+                Write-RunLog -Action daily -Message "群组 [$($Group.Name)] 今天已经预览过学习资料，跳过。"
+                return 'DailySkipped'
+            }
+            Run-DocumentPreviewAction -Group $Group
+            Set-DailyActivityCompleted -GroupId $groupId -Action 'previewDocument'
+            return 'DailyCompleted'
+        }
+        'DocumentDownload' {
+            if (Test-DailyActivityCompleted -GroupId $groupId -Action 'downloadDocument') {
+                Write-RunLog -Action daily -Message "群组 [$($Group.Name)] 今天已经下载过学习资料，跳过。"
+                return 'DailySkipped'
+            }
+            Run-DocumentDownloadAction -Group $Group
+            Set-DailyActivityCompleted -GroupId $groupId -Action 'downloadDocument'
+            return 'DailyCompleted'
+        }
+        'ViewExam' {
+            if (Test-DailyActivityCompleted -GroupId $groupId -Action 'viewExam') {
+                Write-RunLog -Action daily -Message "群组 [$($Group.Name)] 今天已经查看过在线考试，跳过。"
+                return 'DailySkipped'
+            }
+            Run-ViewExamAction -Group $Group
+            Set-DailyActivityCompleted -GroupId $groupId -Action 'viewExam'
+            return 'DailyCompleted'
+        }
+        'ViewHomework' {
+            if (Test-DailyActivityCompleted -GroupId $groupId -Action 'viewHomework') {
+                Write-RunLog -Action daily -Message "群组 [$($Group.Name)] 今天已经查看过作业，跳过。"
+                return 'DailySkipped'
+            }
+            Run-ViewHomeworkAction -Group $Group
+            Set-DailyActivityCompleted -GroupId $groupId -Action 'viewHomework'
+            return 'DailyCompleted'
+        }
+        'ViewNotice' {
+            if (Test-DailyActivityCompleted -GroupId $groupId -Action 'viewNotice') {
+                Write-RunLog -Action daily -Message "群组 [$($Group.Name)] 今天已经查看过群组公告，跳过。"
+                return 'DailySkipped'
+            }
+            Run-ViewNoticeAction -Group $Group
+            Set-DailyActivityCompleted -GroupId $groupId -Action 'viewNotice'
+            return 'DailyCompleted'
+        }
+        'ViewSurvey' {
+            if (Test-DailyActivityCompleted -GroupId $groupId -Action 'viewSurvey') {
+                Write-RunLog -Action daily -Message "群组 [$($Group.Name)] 今天已经查看过课群投票，跳过。"
+                return 'DailySkipped'
+            }
+            Run-ViewSurveyAction -Group $Group
+            Set-DailyActivityCompleted -GroupId $groupId -Action 'viewSurvey'
+            return 'DailyCompleted'
         }
         'Wait' {
             $seconds = [int](Get-ConfigValue $Step 'Seconds' 0)
@@ -3862,7 +4128,7 @@ function Show-FormalRunSummary {
     Write-Host '================ 本次正式任务 ================' -ForegroundColor Cyan
     $dailyLimit = [bool](Get-ConfigValue (Get-ConfigValue $script:Config 'Safety' @{}) 'DailyActivityLimit' $true)
     if ($dailyLimit) {
-        Write-Host '每日限制：每个群组的课程、点赞、评论、发新话题今天各成功后，其余同类步骤自动跳过。' -ForegroundColor DarkYellow
+        Write-Host '每日限制：每个群组的课程、点赞、评论、发新话题和六类查看任务今天各成功后，其余同类步骤自动跳过。' -ForegroundColor DarkYellow
     }
     for ($groupIndex = 0; $groupIndex -lt $groups.Count; $groupIndex++) {
         $group = $groups[$groupIndex]
@@ -3922,6 +4188,24 @@ function Show-FormalRunSummary {
                         (Test-CreatedTopicCompleted -GroupId ([string]$group.GroupId) -Title $title)
                     $stateText = if ($skipCreated) { '跳过（已创建）' } else { '发布新话题' }
                     Write-Host ("  {0:D2}. [创建话题] {1}；{2}；{3}" -f ($stepIndex + 1), $titleText, $contentText, $stateText)
+                }
+                'DocumentPreview' {
+                    Write-Host ("  {0:D2}. [预览学习资料]" -f ($stepIndex + 1))
+                }
+                'DocumentDownload' {
+                    Write-Host ("  {0:D2}. [下载学习资料]" -f ($stepIndex + 1))
+                }
+                'ViewExam' {
+                    Write-Host ("  {0:D2}. [查看在线考试]" -f ($stepIndex + 1))
+                }
+                'ViewHomework' {
+                    Write-Host ("  {0:D2}. [查看作业]" -f ($stepIndex + 1))
+                }
+                'ViewNotice' {
+                    Write-Host ("  {0:D2}. [查看群组公告]" -f ($stepIndex + 1))
+                }
+                'ViewSurvey' {
+                    Write-Host ("  {0:D2}. [查看群组投票]" -f ($stepIndex + 1))
                 }
                 'Wait' {
                     Write-Host ("  {0:D2}. [等待] {1} 秒" -f ($stepIndex + 1), (Get-ConfigValue $step 'Seconds' 0))
@@ -4170,6 +4454,24 @@ function Show-EditableTaskPreview {
                 $contentText = if ([bool](Get-ConfigValue $step 'UseContentLibrary' $false)) { '内容库随机' } else { [string]$step.Content }
                 Write-Host ("   {0:D2}. [创建话题] 标题：{1}；正文：{2}" -f ($s + 1), $titleText, $contentText)
             }
+            elseif ($type -eq 'DocumentPreview') {
+                Write-Host ("   {0:D2}. [预览学习资料]" -f ($s + 1))
+            }
+            elseif ($type -eq 'DocumentDownload') {
+                Write-Host ("   {0:D2}. [下载学习资料]" -f ($s + 1))
+            }
+            elseif ($type -eq 'ViewExam') {
+                Write-Host ("   {0:D2}. [查看在线考试]" -f ($s + 1))
+            }
+            elseif ($type -eq 'ViewHomework') {
+                Write-Host ("   {0:D2}. [查看作业]" -f ($s + 1))
+            }
+            elseif ($type -eq 'ViewNotice') {
+                Write-Host ("   {0:D2}. [查看群组公告]" -f ($s + 1))
+            }
+            elseif ($type -eq 'ViewSurvey') {
+                Write-Host ("   {0:D2}. [查看群组投票]" -f ($s + 1))
+            }
             else {
                 Write-Host ("   {0:D2}. [等待] {1} 秒" -f ($s + 1), $step.Seconds)
             }
@@ -4216,9 +4518,28 @@ function Select-EditableStepIndex {
             'Course' { '课程' }
             'Topic' { '话题' }
             'CreateTopic' { '创建话题' }
+            'DocumentPreview' { '预览学习资料' }
+            'DocumentDownload' { '下载学习资料' }
+            'ViewExam' { '查看在线考试' }
+            'ViewHomework' { '查看作业' }
+            'ViewNotice' { '查看群组公告' }
+            'ViewSurvey' { '查看群组投票' }
             default { '等待' }
         }
-        Write-Host ("[{0}] {1}：{2}" -f ($i + 1), $typeName, (Get-ConfigValue $step 'Title' ("{0} 秒" -f (Get-ConfigValue $step 'Seconds' 0))))
+        $stepDetail = if ([string]$step.Type -in @(
+            'DocumentPreview',
+            'DocumentDownload',
+            'ViewExam',
+            'ViewHomework',
+            'ViewNotice',
+            'ViewSurvey'
+        )) {
+            '自动'
+        }
+        else {
+            Get-ConfigValue $step 'Title' ("{0} 秒" -f (Get-ConfigValue $step 'Seconds' 0))
+        }
+        Write-Host ("[{0}] {1}：{2}" -f ($i + 1), $typeName, $stepDetail)
     }
     Write-Host '[0] 取消'
     while ($true) {
@@ -4437,6 +4758,17 @@ function Edit-EditableStep {
     }
     $workflow = @($group.Workflow)
     $step = $workflow[$stepIndex]
+    if ([string]$step.Type -in @(
+        'DocumentPreview',
+        'DocumentDownload',
+        'ViewExam',
+        'ViewHomework',
+        'ViewNotice',
+        'ViewSurvey'
+    )) {
+        Write-Host '该查看类任务没有可修改参数。' -ForegroundColor Yellow
+        return
+    }
     if ($step.Type -eq 'Course') {
         $step.Title = Read-TextOrDefault -Prompt '课程名称' -Default ([string]$step.Title)
         $step.Url = Read-GroupUrl -Prompt '课程网址' -GroupId ([string]$group.GroupId) -Default ([string]$step.Url)
@@ -5547,6 +5879,38 @@ function Invoke-TopicTitleLibraryEditor {
     }
 }
 
+function Add-EditableViewTasks {
+    $groups = @(Get-EditableGroups)
+    $groupIndex = Select-EditableGroupIndex
+    if ($groupIndex -lt 0) {
+        return
+    }
+    $group = $groups[$groupIndex]
+    $workflow = @($group.Workflow)
+    $definitions = @(
+        [pscustomobject]@{ Type = 'DocumentPreview'; Label = '预览学习资料' },
+        [pscustomobject]@{ Type = 'DocumentDownload'; Label = '下载学习资料' },
+        [pscustomobject]@{ Type = 'ViewExam'; Label = '查看在线考试' },
+        [pscustomobject]@{ Type = 'ViewHomework'; Label = '查看作业' },
+        [pscustomobject]@{ Type = 'ViewNotice'; Label = '查看群组公告' },
+        [pscustomobject]@{ Type = 'ViewSurvey'; Label = '查看群组投票' }
+    )
+    $added = 0
+    foreach ($definition in $definitions) {
+        if (@($workflow | Where-Object { [string]$_.Type -eq $definition.Type }).Count -gt 0) {
+            Write-Host ("已存在：{0}" -f $definition.Label) -ForegroundColor DarkGray
+            continue
+        }
+        if (Read-YesNo -Prompt ("是否添加 [{0}] 任务？" -f $definition.Label) -Default $true) {
+            $workflow += [pscustomobject]@{ Type = $definition.Type }
+            $added++
+        }
+    }
+    $group.Workflow = $workflow
+    Set-EditableGroups -Groups $groups
+    Write-Host ("已添加 {0} 个查看类任务。" -f $added) -ForegroundColor Green
+}
+
 function Invoke-ConfigEditor {
     while ($true) {
         Write-Host ''
@@ -5561,6 +5925,7 @@ function Invoke-ConfigEditor {
         Write-Host '[8] 添加等待步骤'
         Write-Host '[9] 添加发布新话题任务'
         Write-Host '[10] 网页控件与识图适配'
+        Write-Host '[11] 添加查看类任务'
         Write-Host '[0] 保存并返回（直接回车）'
         Write-Host '================================================' -ForegroundColor Cyan
         $choice = (Read-Host '请选择').Trim()
@@ -5579,12 +5944,13 @@ function Invoke-ConfigEditor {
                 '8' { Add-EditableWait }
                 '9' { Add-EditableCreateTopic }
                 '10' { Invoke-GuidedPageSettings }
+                '11' { Add-EditableViewTasks }
                 '0' {
                     if (Save-EditedConfiguration) {
                         return
                     }
                 }
-                default { Write-Host '请输入 0-10。' -ForegroundColor Yellow }
+                default { Write-Host '请输入 0-11。' -ForegroundColor Yellow }
             }
         }
         catch {
@@ -5917,6 +6283,24 @@ function Read-GuidedGlobalTaskSettings {
         CommentAllTopics = Read-YesNo `
             -Prompt '所有被处理的话题是否统一从正文库随机评论？' `
             -Default $true
+        PreviewDocuments = Read-YesNo `
+            -Prompt '每个群组是否执行一次学习资料预览？' `
+            -Default $false
+        DownloadDocuments = Read-YesNo `
+            -Prompt '每个群组是否执行一次学习资料下载？' `
+            -Default $false
+        ViewExams = Read-YesNo `
+            -Prompt '每个群组是否查看一次在线考试列表？' `
+            -Default $false
+        ViewHomeworks = Read-YesNo `
+            -Prompt '每个群组是否进入一次作业查看页面？' `
+            -Default $false
+        ViewNotices = Read-YesNo `
+            -Prompt '每个群组是否查看一次课群公告？' `
+            -Default $false
+        ViewSurveys = Read-YesNo `
+            -Prompt '每个群组是否进入一次课群投票查看页面？' `
+            -Default $false
         CreateTopicsPerGroup = Read-IntegerValue `
             -Prompt '每个群组统一发布几条新话题（0 表示不发布）' `
             -Default 0 `
@@ -5967,6 +6351,24 @@ function Build-GuidedGroupTasks {
                 UseTitleLibrary    = $true
                 UseContentLibrary  = $true
             }
+        }
+        if ([bool]$Settings.PreviewDocuments) {
+            $workflow += [pscustomobject]@{ Type = 'DocumentPreview' }
+        }
+        if ([bool]$Settings.DownloadDocuments) {
+            $workflow += [pscustomobject]@{ Type = 'DocumentDownload' }
+        }
+        if ([bool]$Settings.ViewExams) {
+            $workflow += [pscustomobject]@{ Type = 'ViewExam' }
+        }
+        if ([bool]$Settings.ViewHomeworks) {
+            $workflow += [pscustomobject]@{ Type = 'ViewHomework' }
+        }
+        if ([bool]$Settings.ViewNotices) {
+            $workflow += [pscustomobject]@{ Type = 'ViewNotice' }
+        }
+        if ([bool]$Settings.ViewSurveys) {
+            $workflow += [pscustomobject]@{ Type = 'ViewSurvey' }
         }
 
         if ($workflow.Count -eq 0) {

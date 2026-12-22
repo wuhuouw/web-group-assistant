@@ -38,7 +38,11 @@
     "OutcomeTimeoutSeconds": 30,
     "MinimumCommentLength": 10,
     "CommentIntervalSeconds": 30,
-    "FailedRetryIntervalSeconds": 35
+    "FailedRetryIntervalSeconds": 35,
+    "DocumentPreviewPattern": "预览|查看资料|打开资料",
+    "DocumentDownloadPattern": "下载",
+    "HomeworkOpenPattern": "进入作业|查看作业",
+    "SurveyOpenPattern": "进入投票|查看投票"
   },
   "CommentLibrary": {
     "Path": "Config\\comments.txt",
