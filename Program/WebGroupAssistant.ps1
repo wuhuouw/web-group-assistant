@@ -687,11 +687,19 @@ function Initialize-State {
         $comments = @(Get-ConfigValue -Object $loaded -Name 'comments' -Default @())
         $createdTopics = @(Get-ConfigValue -Object $loaded -Name 'createdTopics' -Default @())
         $completedCourses = @(Get-ConfigValue -Object $loaded -Name 'completedCourses' -Default @())
+        $dailyActivity = Get-ConfigValue -Object $loaded -Name 'dailyActivity' -Default $null
+        if ($null -eq $dailyActivity) {
+            $dailyActivity = [pscustomobject]@{
+                date    = ''
+                entries = @()
+            }
+        }
         $script:State = [pscustomobject]@{
             likes            = $likes
             comments         = $comments
             createdTopics    = $createdTopics
             completedCourses = $completedCourses
+            dailyActivity    = $dailyActivity
         }
     }
     else {
@@ -700,12 +708,93 @@ function Initialize-State {
             comments         = @()
             createdTopics    = @()
             completedCourses = @()
+            dailyActivity    = [pscustomobject]@{
+                date    = ''
+                entries = @()
+            }
         }
     }
 }
 
 function Save-State {
     Save-JsonFile -Path $script:StatePath -Value $script:State
+}
+
+function Initialize-DailyActivityState {
+    if ($null -eq $script:State.PSObject.Properties['dailyActivity'] -or
+        $null -eq $script:State.dailyActivity) {
+        $script:State | Add-Member -NotePropertyName dailyActivity -NotePropertyValue ([pscustomobject]@{
+            date    = ''
+            entries = @()
+        }) -Force
+    }
+    $today = Get-Date -Format 'yyyy-MM-dd'
+    if ([string]$script:State.dailyActivity.date -ne $today) {
+        $script:State.dailyActivity = [pscustomobject]@{
+            date    = $today
+            entries = @()
+        }
+    }
+    $script:State.dailyActivity.entries = @(
+        Get-ConfigValue $script:State.dailyActivity 'entries' @()
+    )
+}
+
+function Get-DailyActivityEntry {
+    param(
+        [Parameter(Mandatory = $true)][string]$GroupId,
+        [switch]$CreateIfMissing
+    )
+    Initialize-DailyActivityState
+    $entries = @($script:State.dailyActivity.entries)
+    foreach ($entry in $entries) {
+        if ($null -ne $entry -and [string]$entry.groupId -eq $GroupId) {
+            return $entry
+        }
+    }
+    if (-not $CreateIfMissing) {
+        return $null
+    }
+    $entry = [pscustomobject]@{
+        groupId     = $GroupId
+        course      = $false
+        like        = $false
+        comment     = $false
+        createTopic = $false
+    }
+    $entries += $entry
+    $script:State.dailyActivity.entries = $entries
+    return $entry
+}
+
+function Test-DailyActivityCompleted {
+    param(
+        [Parameter(Mandatory = $true)][string]$GroupId,
+        [Parameter(Mandatory = $true)][ValidateSet('course', 'like', 'comment', 'createTopic')][string]$Action
+    )
+    $safety = Get-ConfigValue $script:Config 'Safety' @{}
+    if (-not [bool](Get-ConfigValue $safety 'DailyActivityLimit' $true)) {
+        return $false
+    }
+    $entry = Get-DailyActivityEntry -GroupId $GroupId
+    if ($null -eq $entry) {
+        return $false
+    }
+    return [bool]$entry.$Action
+}
+
+function Set-DailyActivityCompleted {
+    param(
+        [Parameter(Mandatory = $true)][string]$GroupId,
+        [Parameter(Mandatory = $true)][ValidateSet('course', 'like', 'comment', 'createTopic')][string]$Action
+    )
+    $safety = Get-ConfigValue $script:Config 'Safety' @{}
+    if (-not [bool](Get-ConfigValue $safety 'DailyActivityLimit' $true)) {
+        return
+    }
+    $entry = Get-DailyActivityEntry -GroupId $GroupId -CreateIfMissing
+    $entry.$Action = $true
+    Save-State
 }
 
 function Get-WorkflowStepKey {
@@ -2728,7 +2817,7 @@ function Run-LikeAction {
             url    = $url
             before = $before
         }
-        return 'AlreadyLikedPage'
+        return 'AlreadyLikedBeforeClick'
     }
     Close-TransientOverlays -Window $window
     $likeMatch = Find-NamedElement -Window $window -Pattern $likePattern | Select-Object -First 1
@@ -2783,6 +2872,10 @@ function Invoke-ReplacementLikes {
     if ($Needed -le 0) {
         return
     }
+    if (Test-DailyActivityCompleted -GroupId ([string]$Group.GroupId) -Action 'like') {
+        Write-RunLog -Action like -Message "群组 [$($Group.Name)] 今天已经完成一次有效点赞，不再寻找补赞话题。"
+        return
+    }
     Write-RunLog -Action like -Message "群组 [$($Group.Name)] 有 $Needed 个点赞未新增或无法确认，开始寻找同群组的未点赞话题补足。" -Data @{
         groupId = [string]$Group.GroupId
         needed  = $Needed
@@ -2817,11 +2910,15 @@ function Invoke-ReplacementLikes {
                 Like  = $true
             }
             $likeResult = Run-LikeAction -Step $step
-            if ($likeResult -eq 'NewLike') {
+            if ($likeResult -in @('NewLike', 'AlreadyLikedPage')) {
                 $completed++
+                Set-DailyActivityCompleted -GroupId ([string]$Group.GroupId) -Action 'like'
                 Write-RunLog -Level SUCCESS -Action like -Message "补赞成功 $completed/$Needed：话题《$title》。"
+                if ([bool](Get-ConfigValue (Get-ConfigValue $script:Config 'Safety' @{}) 'DailyActivityLimit' $true)) {
+                    break
+                }
             }
-            elseif ($likeResult -in @('AlreadyLikedPage', 'SkippedState')) {
+            elseif ($likeResult -in @('AlreadyLikedBeforeClick', 'SkippedState')) {
                 Write-RunLog -Level WARN -Action like -Message "候选话题《$title》此前已点赞，继续寻找下一个未点赞话题。"
             }
         }
@@ -2935,7 +3032,7 @@ function Run-CommentAction {
             if ($StepKey) {
                 Remove-PendingWorkflowComment -Key $StepKey
             }
-            return
+            return 'Skipped'
         }
         $comment = Get-NextLibraryComment
     }
@@ -2943,7 +3040,7 @@ function Run-CommentAction {
         $comment = [string](Get-ConfigValue $Step 'Comment' '')
         if ([string]::IsNullOrWhiteSpace($comment)) {
             Write-RunLog -Action comment -Message "话题《$title》未配置评论，跳过。"
-            return
+            return ''
         }
     }
 
@@ -2959,7 +3056,7 @@ function Run-CommentAction {
         if ($StepKey) {
             Remove-PendingWorkflowComment -Key $StepKey
         }
-        return
+        return 'Skipped'
     }
 
     $window = Ensure-TargetWindow
@@ -2978,7 +3075,7 @@ function Run-CommentAction {
                 comment   = $comment
                 useLibrary = $useLibrary
             }
-            return
+            return 'AlreadyPresent'
         }
 
         $safety = Get-ConfigValue $script:Config 'Safety' @{}
@@ -3085,7 +3182,7 @@ function Run-CommentAction {
                     captcha    = $code
                     useLibrary = $useLibrary
                 }
-                return
+                return 'NewComment'
             }
 
             if ($result.Status -eq 'Uncertain') {
@@ -3223,7 +3320,7 @@ function Run-CreateTopicAction {
             groupId = $groupId
             title   = $title
         }
-        return
+        return 'Skipped'
     }
     if ($useTitleLibrary) {
         $title = Get-NextTopicTitle
@@ -3359,7 +3456,7 @@ function Run-CreateTopicAction {
                 attempt  = $attempt
                 captcha  = $code
             }
-            return
+            return 'Created'
         }
         if ($lastFailure) {
             Write-RunLog -Level WARN -Action topic_submit_button -Message "新话题提交失败：$lastFailure"
@@ -3407,19 +3504,40 @@ function Invoke-WorkflowStep {
         $PendingComment = $null
     )
     $type = [string](Get-ConfigValue $Step 'Type')
+    $groupId = [string]$Group.GroupId
     switch ($type) {
         'Course' {
+            if (Test-DailyActivityCompleted -GroupId $groupId -Action 'course') {
+                Write-RunLog -Action daily -Message "群组 [$($Group.Name)] 今天已经完成一次课程开始行为，跳过其余课程。"
+                return 'DailySkipped'
+            }
             Run-CourseStep -Step $Step -Index ($Index + 1)
+            Set-DailyActivityCompleted -GroupId $groupId -Action 'course'
+            return 'DailyCompleted'
         }
         'Topic' {
             $title = [string](Get-ConfigValue $Step 'Title' (Get-ConfigValue $Step 'Url'))
             $url = [string](Get-ConfigValue $Step 'Url')
+            $shouldLike = [bool](Get-ConfigValue $Step 'Like' $false)
+            $shouldComment = [string](Get-ConfigValue $Step 'Comment' '') -or
+                [bool](Get-ConfigValue $Step 'UseCommentLibrary' $false)
+            $needsLike = $shouldLike -and
+                -not (Test-DailyActivityCompleted -GroupId $groupId -Action 'like')
+            $needsComment = $shouldComment -and
+                -not (Test-DailyActivityCompleted -GroupId $groupId -Action 'comment')
+            if (-not $needsLike -and -not $needsComment) {
+                Write-RunLog -Action daily -Message "话题《$title》所需的点赞和评论今天都已完成，跳过其余话题步骤。"
+                return 'DailySkipped'
+            }
             Write-RunLog -Action topic -Message "步骤 $($Index + 1)：打开话题《$title》。"
             [void](Navigate-Target -Url $url)
             $likeResult = ''
-            if ([bool](Get-ConfigValue $Step 'Like' $false)) {
+            if ($needsLike) {
                 try {
                     $likeResult = Run-LikeAction -Step $Step
+                    if ($likeResult -in @('NewLike', 'AlreadyLikedPage')) {
+                        Set-DailyActivityCompleted -GroupId $groupId -Action 'like'
+                    }
                 }
                 catch {
                     if (Test-UserAbortException -ErrorRecord $_) {
@@ -3429,17 +3547,28 @@ function Invoke-WorkflowStep {
                     $likeResult = 'FailedLike'
                 }
             }
-            $comment = [string](Get-ConfigValue $Step 'Comment' '')
-            if ($comment -or [bool](Get-ConfigValue $Step 'UseCommentLibrary' $false)) {
-                Run-CommentAction `
+            if ($needsComment) {
+                $commentResult = Run-CommentAction `
                     -Step $Step `
                     -StepKey $StepKey `
                     -PendingComment $PendingComment
+                if ($commentResult -eq 'NewComment') {
+                    Set-DailyActivityCompleted -GroupId $groupId -Action 'comment'
+                }
             }
             return $likeResult
         }
         'CreateTopic' {
-            Run-CreateTopicAction -Group $Group -Step $Step
+            if (Test-DailyActivityCompleted -GroupId $groupId -Action 'createTopic') {
+                Write-RunLog -Action daily -Message "群组 [$($Group.Name)] 今天已经成功发布一条新话题，跳过其余发话题步骤。"
+                return 'DailySkipped'
+            }
+            $createResult = Run-CreateTopicAction -Group $Group -Step $Step
+            if ($createResult -eq 'Created') {
+                Set-DailyActivityCompleted -GroupId $groupId -Action 'createTopic'
+                return 'DailyCompleted'
+            }
+            return [string]$createResult
         }
         'Wait' {
             $seconds = [int](Get-ConfigValue $Step 'Seconds' 0)
@@ -3602,7 +3731,7 @@ function Run-Workflow {
                     -StepKey $stepKey `
                     -PendingComment $pending
                 Set-WorkflowStepRecorded -Key $stepKey
-                if ($likeResult -in @('SkippedState', 'AlreadyLikedPage', 'MissingLike', 'UncertainLike', 'FailedLike')) {
+                if ($likeResult -in @('SkippedState', 'AlreadyLikedBeforeClick', 'MissingLike', 'UncertainLike', 'FailedLike')) {
                     $replacementLikeCount++
                 }
             }
@@ -3651,7 +3780,7 @@ function Run-Workflow {
                         -StepKey $item.Key `
                         -PendingComment $pending
                     Set-WorkflowStepRecorded -Key $item.Key
-                    if ($likeResult -in @('SkippedState', 'AlreadyLikedPage', 'MissingLike', 'UncertainLike', 'FailedLike')) {
+                    if ($likeResult -in @('SkippedState', 'AlreadyLikedBeforeClick', 'MissingLike', 'UncertainLike', 'FailedLike')) {
                         $replacementLikeCount++
                     }
                     Write-RunLog -Level SUCCESS -Action workflow -Message "延后步骤在复核第 $pass 轮完成。" -Data @{
@@ -3731,6 +3860,10 @@ function Show-FormalRunSummary {
     $groups = @(Get-SelectedGroups)
     Write-Host ''
     Write-Host '================ 本次正式任务 ================' -ForegroundColor Cyan
+    $dailyLimit = [bool](Get-ConfigValue (Get-ConfigValue $script:Config 'Safety' @{}) 'DailyActivityLimit' $true)
+    if ($dailyLimit) {
+        Write-Host '每日限制：每个群组的课程、点赞、评论、发新话题今天各成功后，其余同类步骤自动跳过。' -ForegroundColor DarkYellow
+    }
     for ($groupIndex = 0; $groupIndex -lt $groups.Count; $groupIndex++) {
         $group = $groups[$groupIndex]
         Write-Host ("群组 {0}/{1}：{2}（ID：{3}），{4} 个步骤" -f ($groupIndex + 1), $groups.Count, $group.Name, $group.GroupId, $group.Workflow.Count) -ForegroundColor Yellow

@@ -46,7 +46,8 @@
   },
   "Safety": {
     "SkipCompleted": true,
-    "StopOnUncertainComment": false
+    "StopOnUncertainComment": false,
+    "DailyActivityLimit": true
   },
   "Resilience": {
     "ContinueAfterStepFailure": true,
