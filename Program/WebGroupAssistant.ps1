@@ -198,6 +198,7 @@ if ([string]::IsNullOrWhiteSpace($ConfigPath)) {
 $ConfigPath = [System.IO.Path]::GetFullPath($ConfigPath)
 $script:RecordsDirectory = Join-Path $script:ProjectRoot 'Records'
 $script:CaptchaDirectory = Join-Path $script:RecordsDirectory 'captcha'
+$script:DownloadCacheDirectory = Join-Path $script:ProjectRoot 'DownloadCache'
 $script:StatePath = Join-Path $script:RecordsDirectory 'state.json'
 $script:WorkflowProgressPath = Join-Path $script:RecordsDirectory 'workflow-progress.json'
 $script:RunId = Get-Date -Format 'yyyyMMdd-HHmmss-fff'
@@ -223,10 +224,14 @@ $script:UnresolvedDeferredSteps = 0
 $script:UnresolvedDeferredItems = @()
 $script:TargetWindowPreparedHandle = [IntPtr]::Zero
 
-foreach ($directory in @($script:RecordsDirectory, $script:CaptchaDirectory)) {
+foreach ($directory in @($script:RecordsDirectory, $script:CaptchaDirectory, $script:DownloadCacheDirectory)) {
     if (-not (Test-Path -LiteralPath $directory)) {
         New-Item -ItemType Directory -Path $directory -Force | Out-Null
     }
+}
+if (Test-Path -LiteralPath $script:DownloadCacheDirectory) {
+    Get-ChildItem -LiteralPath $script:DownloadCacheDirectory -File -Force -ErrorAction SilentlyContinue |
+        Remove-Item -Force -ErrorAction SilentlyContinue
 }
 
 $configDirectory = Split-Path -Parent $ConfigPath
@@ -3639,6 +3644,161 @@ function Run-DocumentPreviewAction {
     Write-RunLog -Level SUCCESS -Action view -Message "群组 [$($Group.Name)] 已打开学习资料预览。"
 }
 
+function Get-BrowserDownloadSourceDirectory {
+    $browser = Get-ConfigValue $script:Config 'Browser' @{}
+    $configured = [string](Get-ConfigValue $browser 'DownloadSourceDirectory' '')
+    if ($configured) {
+        $configured = [Environment]::ExpandEnvironmentVariables($configured)
+        if (Test-Path -LiteralPath $configured) {
+            return [System.IO.Path]::GetFullPath($configured)
+        }
+    }
+    $browserRoots = @(
+        (Join-Path $env:LOCALAPPDATA 'Microsoft\Edge\User Data'),
+        (Join-Path $env:LOCALAPPDATA 'Google\Chrome\User Data'),
+        (Join-Path $env:LOCALAPPDATA 'BraveSoftware\Brave-Browser\User Data')
+    )
+    foreach ($browserRoot in $browserRoots) {
+        if (-not (Test-Path -LiteralPath $browserRoot)) {
+            continue
+        }
+        $profiles = @(Get-ChildItem -LiteralPath $browserRoot -Directory -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -eq 'Default' -or $_.Name -like 'Profile *' })
+        foreach ($profile in $profiles) {
+            $preferencesPath = Join-Path $profile.FullName 'Preferences'
+            if (-not (Test-Path -LiteralPath $preferencesPath)) {
+                continue
+            }
+            try {
+                $preferences = Get-Content -Raw -Encoding UTF8 -LiteralPath $preferencesPath | ConvertFrom-Json
+                $downloadDirectory = [string]$preferences.download.default_directory
+                if ($downloadDirectory -and (Test-Path -LiteralPath $downloadDirectory)) {
+                    return [System.IO.Path]::GetFullPath($downloadDirectory)
+                }
+            }
+            catch {
+            }
+        }
+    }
+    $userProfile = [Environment]::GetFolderPath('UserProfile')
+    return (Join-Path $userProfile 'Downloads')
+}
+
+function Get-DownloadDirectorySnapshot {
+    param([Parameter(Mandatory = $true)][string]$Directory)
+    $snapshot = @{}
+    if (-not (Test-Path -LiteralPath $Directory)) {
+        return $snapshot
+    }
+    foreach ($file in @(Get-ChildItem -LiteralPath $Directory -File -Force -ErrorAction SilentlyContinue)) {
+        try {
+            $snapshot[$file.FullName] = '{0}|{1}' -f $file.Length, $file.LastWriteTimeUtc.Ticks
+        }
+        catch {
+        }
+    }
+    return $snapshot
+}
+
+function Get-NewDownloadedFiles {
+    param(
+        [Parameter(Mandatory = $true)][string]$Directory,
+        [Parameter(Mandatory = $true)][hashtable]$Before
+    )
+    $items = @()
+    if (-not (Test-Path -LiteralPath $Directory)) {
+        return $items
+    }
+    foreach ($file in @(Get-ChildItem -LiteralPath $Directory -File -Force -ErrorAction SilentlyContinue)) {
+        if ($file.Extension -in @('.crdownload', '.part', '.tmp', '.download')) {
+            continue
+        }
+        try {
+            $signature = '{0}|{1}' -f $file.Length, $file.LastWriteTimeUtc.Ticks
+            if (-not $Before.ContainsKey($file.FullName) -or $Before[$file.FullName] -ne $signature) {
+                $items += [pscustomobject]@{
+                    File      = $file
+                    FullName  = $file.FullName
+                    Signature = $signature
+                }
+            }
+        }
+        catch {
+        }
+    }
+    return $items
+}
+
+function Wait-ForNewDownloadFiles {
+    param(
+        [Parameter(Mandatory = $true)][string]$Directory,
+        [Parameter(Mandatory = $true)][hashtable]$Before,
+        [int]$TimeoutSeconds = 60
+    )
+    $deadline = (Get-Date).AddSeconds([Math]::Max(5, $TimeoutSeconds))
+    $lastLayout = ''
+    $stableMilliseconds = 0
+    do {
+        Test-UserControl
+        $newFiles = @(Get-NewDownloadedFiles -Directory $Directory -Before $Before)
+        $layout = (@(
+            $newFiles |
+                Sort-Object FullName |
+                ForEach-Object { "$($_.FullName)|$($_.Signature)" }
+        ) -join "`n")
+        if ($newFiles.Count -gt 0 -and $layout -eq $lastLayout) {
+            $stableMilliseconds += 300
+            if ($stableMilliseconds -ge 1000) {
+                return @($newFiles | ForEach-Object { $_.File })
+            }
+        }
+        else {
+            $lastLayout = $layout
+            $stableMilliseconds = 0
+        }
+        Wait-WithControl -Milliseconds 300
+    } while ((Get-Date) -lt $deadline)
+    return @()
+}
+
+function Move-DownloadsToCache {
+    param([Parameter(Mandatory = $true)][object[]]$Files)
+    if (-not (Test-Path -LiteralPath $script:DownloadCacheDirectory)) {
+        New-Item -ItemType Directory -Path $script:DownloadCacheDirectory -Force | Out-Null
+    }
+    $cacheFiles = @()
+    $timestamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+    foreach ($file in $Files) {
+        $sourcePath = [System.IO.Path]::GetFullPath($file.FullName)
+        if ($sourcePath.StartsWith(
+            [System.IO.Path]::GetFullPath($script:DownloadCacheDirectory),
+            [System.StringComparison]::OrdinalIgnoreCase
+        )) {
+            $cacheFiles += $sourcePath
+            continue
+        }
+        $destinationPath = Join-Path $script:DownloadCacheDirectory ("{0}-{1}" -f $timestamp, $file.Name)
+        $suffix = 1
+        while (Test-Path -LiteralPath $destinationPath) {
+            $destinationPath = Join-Path $script:DownloadCacheDirectory (
+                "{0}-{1}-{2}" -f $timestamp, $suffix, $file.Name
+            )
+            $suffix++
+        }
+        Move-Item -LiteralPath $sourcePath -Destination $destinationPath -Force
+        $cacheFiles += $destinationPath
+    }
+    return $cacheFiles
+}
+
+function Clear-DownloadCache {
+    if (-not (Test-Path -LiteralPath $script:DownloadCacheDirectory)) {
+        return
+    }
+    Get-ChildItem -LiteralPath $script:DownloadCacheDirectory -File -Force -ErrorAction SilentlyContinue |
+        Remove-Item -Force -ErrorAction SilentlyContinue
+}
+
 function Run-DocumentDownloadAction {
     param([Parameter(Mandatory = $true)]$Group)
     $baseUrl = Get-WebGroupBaseUrl -Url ([string]$Group.StartUrl) -GroupId ([string]$Group.GroupId)
@@ -3648,6 +3808,8 @@ function Run-DocumentDownloadAction {
     Wait-WithControl -Milliseconds 1200
     $posting = Get-ConfigValue $script:Config 'Posting' @{}
     $downloadPattern = [string](Get-ConfigValue $posting 'DocumentDownloadPattern' '下载')
+    $sourceDirectory = Get-BrowserDownloadSourceDirectory
+    $beforeDownload = Get-DownloadDirectorySnapshot -Directory $sourceDirectory
     $downloadMatch = Find-NamedActionMatch -Window $window -Pattern $downloadPattern
     if ($null -eq $downloadMatch) {
         $previewPattern = [string](Get-ConfigValue $posting 'DocumentPreviewPattern' '预览|查看资料|打开资料')
@@ -3659,8 +3821,21 @@ function Run-DocumentDownloadAction {
         throw '已打开资料页面，但未找到下载入口。'
     }
     [void](Invoke-ElementOrAncestor -Window $window -Element $downloadMatch.Element)
-    Wait-WithControl -Milliseconds 1600
-    Write-RunLog -Level SUCCESS -Action view -Message "群组 [$($Group.Name)] 已点击学习资料下载。"
+    $browser = Get-ConfigValue $script:Config 'Browser' @{}
+    $timeout = [int](Get-ConfigValue $browser 'DownloadWaitTimeoutSeconds' 60)
+    $downloaded = @(Wait-ForNewDownloadFiles `
+        -Directory $sourceDirectory `
+        -Before $beforeDownload `
+        -TimeoutSeconds $timeout)
+    if ($downloaded.Count -eq 0) {
+        throw "已点击资料下载，但在 $timeout 秒内没有检测到下载完成的文件。"
+    }
+    $cacheFiles = @(Move-DownloadsToCache -Files $downloaded)
+    foreach ($cacheFile in $cacheFiles) {
+        Write-RunLog -Level SUCCESS -Action view -Message "学习资料已保存到临时下载目录：$cacheFile"
+    }
+    Clear-DownloadCache
+    Write-RunLog -Level SUCCESS -Action view -Message "群组 [$($Group.Name)] 学习资料下载任务完成，临时文件已自动清理。"
 }
 
 function Run-ViewExamAction {
@@ -4107,6 +4282,7 @@ function Run-Workflow {
     else {
         Set-WorkflowProgressStatus -Status 'Completed' -UnresolvedCount 0
     }
+    Clear-DownloadCache
     Reset-RunCompletionState
 }
 

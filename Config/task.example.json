@@ -11,6 +11,8 @@
     "WindowClassName": "Chrome_WidgetWin_1",
     "MaximizeTargetWindow": true,
     "ResetZoomBeforeNavigation": true,
+    "DownloadSourceDirectory": "",
+    "DownloadWaitTimeoutSeconds": 60,
     "AddressBarAutomationId": "address_bar",
     "PageLoadTimeoutSeconds": 25
   },
