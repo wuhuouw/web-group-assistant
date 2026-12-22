@@ -710,6 +710,7 @@ function Initialize-State {
     if (Test-Path -LiteralPath $script:StatePath) {
         $loaded = Read-JsonFile -Path $script:StatePath
         $likes = @(Get-ConfigValue -Object $loaded -Name 'likes' -Default @())
+        $likeClicks = @(Get-ConfigValue -Object $loaded -Name 'likeClicks' -Default @())
         $comments = @(Get-ConfigValue -Object $loaded -Name 'comments' -Default @())
         $createdTopics = @(Get-ConfigValue -Object $loaded -Name 'createdTopics' -Default @())
         $completedCourses = @(Get-ConfigValue -Object $loaded -Name 'completedCourses' -Default @())
@@ -722,6 +723,7 @@ function Initialize-State {
         }
         $script:State = [pscustomobject]@{
             likes            = $likes
+            likeClicks       = $likeClicks
             comments         = $comments
             createdTopics    = $createdTopics
             completedCourses = $completedCourses
@@ -731,6 +733,7 @@ function Initialize-State {
     else {
         $script:State = [pscustomobject]@{
             likes            = @()
+            likeClicks       = @()
             comments         = @()
             createdTopics    = @()
             completedCourses = @()
@@ -1085,6 +1088,46 @@ function Set-LikeCompleted {
     }
     $script:State.likes = $likes
     Save-State
+}
+
+function Set-LikeClicked {
+    param([Parameter(Mandatory = $true)][string]$Url)
+    $items = @(
+        @($script:State.likeClicks) |
+            Where-Object { $null -ne $_ -and [string]$_.url -ne $Url }
+    )
+    $items += [pscustomobject]@{
+        url       = $Url
+        clickedAt = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
+    }
+    $script:State.likeClicks = $items
+    Save-State
+}
+
+function Test-LikeClickedToday {
+    param([Parameter(Mandatory = $true)][string]$Url)
+    $today = Get-Date -Format 'yyyy-MM-dd'
+    foreach ($item in @($script:State.likeClicks)) {
+        if ($null -ne $item -and
+            [string]$item.url -eq $Url -and
+            ([string]$item.clickedAt).StartsWith($today)) {
+            return $true
+        }
+    }
+    return $false
+}
+
+function Test-OtherLikeClickedToday {
+    param([Parameter(Mandatory = $true)][string]$CurrentUrl)
+    $today = Get-Date -Format 'yyyy-MM-dd'
+    foreach ($item in @($script:State.likeClicks)) {
+        if ($null -ne $item -and
+            ([string]$item.clickedAt).StartsWith($today) -and
+            [string]$item.url -ne $CurrentUrl) {
+            return $true
+        }
+    }
+    return $false
 }
 
 function Set-CommentCompleted {
@@ -2869,6 +2912,50 @@ function Run-CourseStep {
     }
 }
 
+function Get-LikeControlState {
+    param(
+        [Parameter(Mandatory = $true)]$Window,
+        [Parameter(Mandatory = $true)][string]$LikePattern,
+        [Parameter(Mandatory = $true)][string]$LikedPattern,
+        [Parameter(Mandatory = $true)][string]$DuplicateText
+    )
+    $alert = Find-NamedElement -Window $Window -Pattern $DuplicateText -AllowOffscreen | Select-Object -First 1
+    if ($null -ne $alert) {
+        return [pscustomobject]@{ Status = 'Liked'; Count = 0; Element = $null; Alert = $alert }
+    }
+    $likedMatch = Find-NamedElement -Window $Window -Pattern $LikedPattern | Select-Object -First 1
+    if ($null -ne $likedMatch) {
+        $count = 0
+        if ($likedMatch.Name -match '(\d+)') {
+            $count = [int]$Matches[1]
+        }
+        return [pscustomobject]@{ Status = 'Liked'; Count = $count; Element = $likedMatch.Element; Alert = $null }
+    }
+    $likeMatch = Find-NamedElement -Window $Window -Pattern $LikePattern | Select-Object -First 1
+    if ($null -eq $likeMatch) {
+        return [pscustomobject]@{ Status = 'Unknown'; Count = 0; Element = $null; Alert = $null }
+    }
+    $count = 0
+    if ($likeMatch.Name -match '(\d+)') {
+        $count = [int]$Matches[1]
+    }
+    if (Test-ElementAppearsOrange -Element $likeMatch.Element) {
+        return [pscustomobject]@{ Status = 'Liked'; Count = $count; Element = $likeMatch.Element; Alert = $null }
+    }
+    return [pscustomobject]@{ Status = 'NotLiked'; Count = $count; Element = $likeMatch.Element; Alert = $null }
+}
+
+function Refresh-TargetPageForReview {
+    param([Parameter(Mandatory = $true)]$Window)
+    Activate-Window -Window $Window
+    [NativeUi]::KeyTap(0x74)
+    Wait-WithControl -Milliseconds 2600
+    $updated = Ensure-TargetWindow
+    Close-TransientOverlays -Window $updated
+    Wait-WithControl -Milliseconds 600
+    return $updated
+}
+
 function Run-LikeAction {
     param(
         [Parameter(Mandatory = $true)]$Step
@@ -2878,6 +2965,7 @@ function Run-LikeAction {
     $title = [string](Get-ConfigValue $Step 'Title' $url)
     $posting = Get-ConfigValue $script:Config 'Posting' @{}
     $likePattern = [string](Get-ConfigValue $posting 'LikeButtonPattern' '^\s*点赞\s*[（(]?\d*[)）]?\s*$')
+    $likedPattern = [string](Get-ConfigValue $posting 'LikedButtonPattern' '取消点赞|已点赞|已赞|取消赞')
     $duplicateLikeText = [string](Get-ConfigValue $posting 'DuplicateLikeText' '请勿重复点赞')
     if ([bool](Get-ConfigValue (Get-ConfigValue $script:Config 'Safety' @{}) 'SkipCompleted' $true) -and
         (Test-LikeCompleted -Url $url)) {
@@ -2890,65 +2978,55 @@ function Run-LikeAction {
         Wait-WithControl -Milliseconds 350
         Close-TransientOverlays -Window $window
     }
-    $likeMatch = Find-NamedElement -Window $window -Pattern $likePattern | Select-Object -First 1
-    if ($null -eq $likeMatch) {
-        Write-RunLog -Level WARN -Action like -Message "话题《$title》未找到点赞控件，跳过点赞并继续评论。"
+    $state = Get-LikeControlState `
+        -Window $window `
+        -LikePattern $likePattern `
+        -LikedPattern $likedPattern `
+        -DuplicateText $duplicateLikeText
+    if ($state.Status -eq 'Unknown') {
+        Write-RunLog -Level WARN -Action like -Message "话题《$title》未识别到点赞状态，将保留待复核并继续评论。"
         return 'MissingLike'
     }
-    $before = 0
-    if ($likeMatch.Name -match '(\d+)') {
-        $before = [int]$Matches[1]
-    }
-    if (Test-ElementAppearsOrange -Element $likeMatch.Element) {
+    if ($state.Status -eq 'Liked') {
         Set-LikeCompleted -Url $url
-        Write-RunLog -Level SUCCESS -Action like -Message "话题《$title》此前已点赞（按钮为橙色），已记录为完成并继续。" -Data @{
-            url    = $url
-            before = $before
+        Write-RunLog -Level SUCCESS -Action like -Message "话题《$title》已处于已点赞状态，已记录为完成并继续。"
+        if (Test-LikeClickedToday -Url $url) {
+            return 'AlreadyLikedPage'
         }
         return 'AlreadyLikedBeforeClick'
     }
-    Close-TransientOverlays -Window $window
-    $likeMatch = Find-NamedElement -Window $window -Pattern $likePattern | Select-Object -First 1
-    if ($null -eq $likeMatch) {
-        Write-RunLog -Level WARN -Action like -Message "话题《$title》关闭遮罩后仍未找到点赞控件，跳过点赞并继续评论。"
-        return 'MissingLike'
-    }
+    $before = $state.Count
+    $likeMatch = $state.Element
     Write-RunLog -Action like -Message "点击话题《$title》的点赞按钮，当前计数 $before。"
-    [void](Invoke-ElementOrAncestor -Window $window -Element $likeMatch.Element)
+    Set-LikeClicked -Url $url
+    [void](Invoke-ElementOrAncestor -Window $window -Element $likeMatch)
     Wait-WithControl -Milliseconds 1400
-    $afterMatch = Find-NamedElement -Window $window -Pattern $likePattern | Select-Object -First 1
-    $after = $before
-    if ($null -ne $afterMatch -and $afterMatch.Name -match '(\d+)') {
-        $after = [int]$Matches[1]
-    }
-    if ($after -gt $before) {
+    $state = Get-LikeControlState `
+        -Window $window `
+        -LikePattern $likePattern `
+        -LikedPattern $likedPattern `
+        -DuplicateText $duplicateLikeText
+    if ($state.Status -eq 'Liked' -or $state.Count -gt $before) {
         Set-LikeCompleted -Url $url
-        Write-RunLog -Level SUCCESS -Action like -Message "话题《$title》点赞成功：$before → $after。" -Data @{
-            url    = $url
-            before = $before
-            after  = $after
-        }
+        Write-RunLog -Level SUCCESS -Action like -Message "话题《$title》点赞成功：$before → $($state.Count)。"
         return 'NewLike'
     }
-    Close-TransientOverlays -Window $window
-    $afterMatch = Find-NamedElement -Window $window -Pattern $likePattern | Select-Object -First 1
-    if ($null -ne $afterMatch -and (Test-ElementAppearsOrange -Element $afterMatch.Element)) {
+    $window = Refresh-TargetPageForReview -Window $window
+    $state = Get-LikeControlState `
+        -Window $window `
+        -LikePattern $likePattern `
+        -LikedPattern $likedPattern `
+        -DuplicateText $duplicateLikeText
+    if ($state.Status -eq 'Liked') {
         Set-LikeCompleted -Url $url
-        Write-RunLog -Level SUCCESS -Action like -Message "话题《$title》已处于已点赞状态，已记录为完成并继续。" -Data @{
-            url    = $url
-            before = $before
-            after  = $after
-        }
+        Write-RunLog -Level SUCCESS -Action like -Message "刷新话题页面后确认点赞成功。"
         return 'AlreadyLikedPage'
     }
-    $alert = Find-NamedElement -Window $window -Pattern $duplicateLikeText -AllowOffscreen | Select-Object -First 1
-    if ($null -ne $alert) {
-        [NativeUi]::KeyTap(0x0D)
-        Set-LikeCompleted -Url $url
-        Write-RunLog -Action like -Message "话题《$title》此前已点赞，已关闭重复点赞提示。"
-        return 'AlreadyLikedPage'
+    if ($state.Status -eq 'NotLiked') {
+        Write-RunLog -Level WARN -Action like -Message "刷新后明确显示尚未点赞；本次不重复点击，保留为待重试。"
+        return 'NotLikedAfterRefresh'
     }
-    Write-RunLog -Level WARN -Action like -Message "话题《$title》点赞后计数未变化，无法确认点赞状态；继续执行评论并稍后补赞。"
+    Write-RunLog -Level WARN -Action like -Message "刷新后仍无法确认点赞状态；不会重复点击，保留为待复核。"
     return 'UncertainLike'
 }
 
@@ -3009,12 +3087,31 @@ function Invoke-ReplacementLikes {
             elseif ($likeResult -in @('AlreadyLikedBeforeClick', 'SkippedState')) {
                 Write-RunLog -Level WARN -Action like -Message "候选话题《$title》此前已点赞，继续寻找下一个未点赞话题。"
             }
+            elseif ($likeResult -in @('NotLikedAfterRefresh', 'UncertainLike')) {
+                Write-RunLog -Level WARN -Action like -Message "候选话题《$title》点赞后尚未确认，暂停继续补赞并保留待复核。"
+                $script:UnresolvedDeferredSteps++
+                $script:UnresolvedDeferredItems += [pscustomobject]@{
+                    Group = $Group
+                    Step  = $step
+                    Index = -1
+                    Key   = "like-recheck|$url"
+                    Pass  = 0
+                    SkipRetry = $true
+                    PendingComment = $null
+                    LastError = $likeResult
+                }
+                return
+            }
         }
         catch {
             if ($_.Exception.Message -eq '__USER_ABORT__') {
                 throw
             }
             Write-RunLog -Level WARN -Action like -Message "补赞候选《$title》失败：$($_.Exception.Message)"
+            if (Test-LikeClickedToday -Url $url) {
+                $script:UnresolvedDeferredSteps++
+                return
+            }
             continue
         }
         if ($completed -ge $Needed) {
@@ -3984,8 +4081,11 @@ function Invoke-WorkflowStep {
             $shouldLike = [bool](Get-ConfigValue $Step 'Like' $false)
             $shouldComment = [string](Get-ConfigValue $Step 'Comment' '') -or
                 [bool](Get-ConfigValue $Step 'UseCommentLibrary' $false)
+            $likeCompletedToday = Test-DailyActivityCompleted -GroupId $groupId -Action 'like'
+            $likePendingForOtherTopic = Test-OtherLikeClickedToday -CurrentUrl $url
             $needsLike = $shouldLike -and
-                -not (Test-DailyActivityCompleted -GroupId $groupId -Action 'like')
+                -not $likeCompletedToday -and
+                -not $likePendingForOtherTopic
             $needsComment = $shouldComment -and
                 -not (Test-DailyActivityCompleted -GroupId $groupId -Action 'comment')
             if (-not $needsLike -and -not $needsComment) {
@@ -4010,6 +4110,9 @@ function Invoke-WorkflowStep {
                     $likeResult = 'FailedLike'
                 }
             }
+            elseif ($shouldLike -and -not $likeCompletedToday -and $likePendingForOtherTopic) {
+                Write-RunLog -Level WARN -Action like -Message "群组 [$($Group.Name)] 今天已有一项点赞等待复核，暂不点击其他话题。"
+            }
             if ($needsComment) {
                 $commentResult = Run-CommentAction `
                     -Step $Step `
@@ -4018,6 +4121,18 @@ function Invoke-WorkflowStep {
                 if ($commentResult -in @('NewComment', 'AlreadyPresentToday')) {
                     Set-DailyActivityCompleted -GroupId $groupId -Action 'comment'
                 }
+            }
+            if ($needsLike -and $likeResult -in @(
+                'MissingLike',
+                'NotLikedAfterRefresh',
+                'UncertainLike',
+                'FailedLike'
+            )) {
+                $exception = New-DeferredWorkflowException `
+                    -Message "话题《$title》今日点赞尚未确认，已保留待复核，不会继续点击其他话题。" `
+                    -SkipDeferredRetry $false `
+                    -Reason $likeResult
+                throw $exception
             }
             return $likeResult
         }
