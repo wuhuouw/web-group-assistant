@@ -220,6 +220,8 @@ $script:RunCompletedComments = @{}
 $script:RunCompletedLibraryComments = @{}
 $script:RunCompletedCreatedTopics = @{}
 $script:WorkflowProgress = $null
+$script:ResumeGroupId = ''
+$script:ResumeStepIndex = -1
 $script:UnresolvedDeferredSteps = 0
 $script:UnresolvedDeferredItems = @()
 $script:TargetWindowPreparedHandle = [IntPtr]::Zero
@@ -888,11 +890,31 @@ function Initialize-WorkflowProgress {
                     unresolvedSteps  = $unresolved
                     blockedSteps     = $blocked
                     pendingComments  = $pending
+                    lastGroupId      = [string](Get-ConfigValue $loaded 'lastGroupId' '')
+                    lastStepIndex    = [int](Get-ConfigValue $loaded 'lastStepIndex' -1)
+                    lastStepType     = [string](Get-ConfigValue $loaded 'lastStepType' '')
+                    lastStepKey      = [string](Get-ConfigValue $loaded 'lastStepKey' '')
+                    currentStatus    = 'Interrupted'
+                    currentStartedAt = [string](Get-ConfigValue $loaded 'currentStartedAt' '')
+                }
+                $savedGroupId = [string]$script:WorkflowProgress.lastGroupId
+                $savedStepIndex = [int]$script:WorkflowProgress.lastStepIndex
+                $savedState = [string]$script:WorkflowProgress.currentStatus
+                if ($savedGroupId -and $savedStepIndex -ge 0) {
+                    $script:ResumeGroupId = $savedGroupId
+                    $script:ResumeStepIndex = if ($savedState -eq 'Completed') {
+                        $savedStepIndex + 1
+                    }
+                    else {
+                        $savedStepIndex
+                    }
                 }
                 Write-RunLog -Level WARN -Action progress -Message '检测到上次未正常完成的运行，将从已记录进度继续。' -Data @{
                     previousRunId = $script:WorkflowProgress.runId
                     completedCount = $completed.Count
                     pendingCount = $pending.Count
+                    lastGroupId = [string]$script:WorkflowProgress.lastGroupId
+                    lastStepIndex = [int]$script:WorkflowProgress.lastStepIndex
                 }
                 Save-WorkflowProgress
                 return
@@ -916,11 +938,19 @@ function Initialize-WorkflowProgress {
                     unresolvedSteps  = @()
                     blockedSteps     = $carriedBlocked
                     pendingComments  = $carriedPending
+                    lastGroupId      = ''
+                    lastStepIndex    = -1
+                    lastStepType     = ''
+                    lastStepKey      = ''
+                    currentStatus    = ''
+                    currentStartedAt = ''
                 }
                 Write-RunLog -Level WARN -Action progress -Message '上次主流程已走完但存在延后项，本次将开始新一轮完整执行，不会跳过其余已完成步骤。' -Data @{
                     carriedPendingCount = $carriedPending.Count
                     carriedBlockedCount = $carriedBlocked.Count
                 }
+                $script:ResumeGroupId = ''
+                $script:ResumeStepIndex = -1
                 Save-WorkflowProgress
                 return
             }
@@ -939,7 +969,15 @@ function Initialize-WorkflowProgress {
         unresolvedSteps  = @()
         blockedSteps     = @()
         pendingComments  = @()
+        lastGroupId      = ''
+        lastStepIndex    = -1
+        lastStepType     = ''
+        lastStepKey      = ''
+        currentStatus    = ''
+        currentStartedAt = ''
     }
+    $script:ResumeGroupId = ''
+    $script:ResumeStepIndex = -1
     Save-WorkflowProgress
 }
 
@@ -4295,10 +4333,27 @@ function Run-Workflow {
     Initialize-WorkflowProgress
     $settings = Get-ResilienceSettings
     $groups = @(Get-SelectedGroups)
+    $resumeGroupId = $script:ResumeGroupId
+    $resumeStepIndex = $script:ResumeStepIndex
+    if ($resumeGroupId -and
+        @($groups | Where-Object { [string]$_.GroupId -eq $resumeGroupId }).Count -eq 0) {
+        $resumeGroupId = ''
+        $resumeStepIndex = -1
+    }
     $script:UnresolvedDeferredSteps = 0
     $script:UnresolvedDeferredItems = @()
 
     foreach ($group in $groups) {
+        $firstStepIndex = 0
+        if ($resumeGroupId) {
+            if ([string]$group.GroupId -ne $resumeGroupId) {
+                continue
+            }
+            $firstStepIndex = [Math]::Max(0, $resumeStepIndex)
+            Write-RunLog -Level WARN -Action progress -Message ("根据恢复游标，从群组 {0} 的步骤 {1} 开始。" -f $group.GroupId, ($firstStepIndex + 1))
+            $resumeGroupId = ''
+            $resumeStepIndex = -1
+        }
         $replacementLikeCount = 0
         $deferredItems = @()
         Write-RunLog -Action group -Message ("开始群组 [{0}]，GroupId={1}，共 {2} 个步骤。" -f $group.Name, $group.GroupId, $group.Workflow.Count) -Data @{
@@ -4338,7 +4393,7 @@ function Run-Workflow {
             continue
         }
 
-        for ($index = 0; $index -lt $group.Workflow.Count; $index++) {
+        for ($index = $firstStepIndex; $index -lt $group.Workflow.Count; $index++) {
             Test-UserControl
             $step = $group.Workflow[$index]
             $stepKey = Get-WorkflowStepKey -Group $group -Index $index -Step $step
@@ -4362,6 +4417,13 @@ function Run-Workflow {
                 Write-RunLog -Level WARN -Action progress -Message "步骤 $($index + 1) 上次结果无法确认，已保留为待人工复核，不自动重复提交。"
                 continue
             }
+            $script:WorkflowProgress.lastGroupId = [string]$group.GroupId
+            $script:WorkflowProgress.lastStepIndex = $index
+            $script:WorkflowProgress.lastStepType = [string]$step.Type
+            $script:WorkflowProgress.lastStepKey = $stepKey
+            $script:WorkflowProgress.currentStatus = 'InProgress'
+            $script:WorkflowProgress.currentStartedAt = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
+            Save-WorkflowProgress
             try {
                 $likeResult = Invoke-WorkflowStep `
                     -Group $group `
@@ -4369,6 +4431,7 @@ function Run-Workflow {
                     -Index $index `
                     -StepKey $stepKey `
                     -PendingComment $pending
+                $script:WorkflowProgress.currentStatus = 'Completed'
                 Set-WorkflowStepRecorded -Key $stepKey
                 if ($likeResult -in @('SkippedState', 'AlreadyLikedBeforeClick', 'MissingLike', 'UncertainLike', 'FailedLike')) {
                     $replacementLikeCount++
@@ -4388,6 +4451,7 @@ function Run-Workflow {
                     -Key $stepKey `
                     -ErrorRecord $_
                 $deferredItems += $item
+                $script:WorkflowProgress.currentStatus = 'Deferred'
                 Set-WorkflowStepUnresolved -Key $stepKey
                 Write-RunLog -Level WARN -Action workflow -Message "步骤 $($index + 1) 未完成，已延后并继续后续步骤：$($item.LastError)" -Data @{
                     stepKey = $stepKey
@@ -4411,6 +4475,13 @@ function Run-Workflow {
                     continue
                 }
                 $pending = Get-PendingWorkflowComment -Key $item.Key
+                $script:WorkflowProgress.lastGroupId = [string]$item.Group.GroupId
+                $script:WorkflowProgress.lastStepIndex = [int]$item.Index
+                $script:WorkflowProgress.lastStepType = [string]$item.Step.Type
+                $script:WorkflowProgress.lastStepKey = [string]$item.Key
+                $script:WorkflowProgress.currentStatus = 'Rechecking'
+                $script:WorkflowProgress.currentStartedAt = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
+                Save-WorkflowProgress
                 try {
                     $likeResult = Invoke-WorkflowStep `
                         -Group $item.Group `
@@ -4418,6 +4489,7 @@ function Run-Workflow {
                         -Index $item.Index `
                         -StepKey $item.Key `
                         -PendingComment $pending
+                    $script:WorkflowProgress.currentStatus = 'Completed'
                     Set-WorkflowStepRecorded -Key $item.Key
                     if ($likeResult -in @('SkippedState', 'AlreadyLikedBeforeClick', 'MissingLike', 'UncertainLike', 'FailedLike')) {
                         $replacementLikeCount++
@@ -4438,6 +4510,8 @@ function Run-Workflow {
                         -ErrorRecord $_ `
                         -Pass $pass
                     $remainingItems += $updated
+                    $script:WorkflowProgress.currentStatus = 'Deferred'
+                    Save-WorkflowProgress
                     Write-RunLog -Level WARN -Action workflow -Message "延后步骤复核第 $pass 轮仍未完成：$($updated.LastError)"
                 }
             }
@@ -4719,6 +4793,25 @@ function Show-Banner {
     Write-Host ("配置：{0}" -f $ConfigPath)
     Write-Host ("日志：{0}" -f $script:LogPath)
     Write-Host ("当前群组：{0}" -f $currentGroupDisplay) -ForegroundColor Yellow
+    if (Test-Path -LiteralPath $script:WorkflowProgressPath) {
+        try {
+            $savedProgress = Read-JsonFile -Path $script:WorkflowProgressPath
+            if ([string](Get-ConfigValue $savedProgress 'status' '') -eq 'Running') {
+                $lastIndex = [int](Get-ConfigValue $savedProgress 'lastStepIndex' -1)
+                $currentState = [string](Get-ConfigValue $savedProgress 'currentStatus' '')
+                $nextIndex = if ($currentState -eq 'Completed') { $lastIndex + 2 } else { $lastIndex + 1 }
+                if ($nextIndex -lt 1) { $nextIndex = 1 }
+                Write-Host (
+                    "上次未完成进度：群组 {0}，下次从步骤 {1} 开始（已记录完成 {2} 步）" -f
+                    [string](Get-ConfigValue $savedProgress 'lastGroupId' '未知'),
+                    $nextIndex,
+                    @(Get-ConfigValue $savedProgress 'completedSteps' @()).Count
+                ) -ForegroundColor Yellow
+            }
+        }
+        catch {
+        }
+    }
     Write-Host ''
 }
 

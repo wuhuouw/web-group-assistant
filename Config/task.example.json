@@ -61,7 +61,7 @@
   },
   "Resilience": {
     "ContinueAfterStepFailure": true,
-    "ResumeIncompleteRun": false,
+    "ResumeIncompleteRun": true,
     "MaxCommentAttempts": 3,
     "DeferredPasses": 2,
     "DeferredRetryDelayMinSeconds": 35,
