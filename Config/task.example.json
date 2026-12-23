@@ -22,7 +22,7 @@
     "RecognizerWindowClassName": "Chrome_WidgetWin_1",
     "RecognizerChatUrl": "https://example.invalid/recognizer",
     "AutoOpenRecognizer": false,
-    "TimeoutSeconds": 30,
+    "TimeoutSeconds": 120,
     "AfterPasteWaitMilliseconds": 2500,
     "RecognizerPrompt": "请只输出图片中的四个大写字母或数字，不要解释。",
     "InputXPercent": 50,

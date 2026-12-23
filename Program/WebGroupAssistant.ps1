@@ -205,6 +205,8 @@ $script:RunId = Get-Date -Format 'yyyyMMdd-HHmmss-fff'
 $script:LogPath = Join-Path $script:RecordsDirectory ("run-{0}.jsonl" -f $script:RunId)
 $script:TargetWindow = $null
 $script:RecognizerWindow = $null
+$script:PendingRecognizerBefore = $null
+$script:PendingRecognizerHandle = [IntPtr]::Zero
 $script:LastCommentSucceededAt = $null
 $script:Config = $null
 $script:Groups = @()
@@ -2667,6 +2669,44 @@ function Save-CaptchaImage {
     }
 }
 
+function Get-NewRecognizerCode {
+    param(
+        [Parameter(Mandatory = $true)]$Snapshot,
+        [Parameter(Mandatory = $true)]$Before
+    )
+    $newRows = @()
+    foreach ($group in @($Snapshot.Rows | Group-Object Text)) {
+        $old = 0
+        if ($Before.Counts.ContainsKey($group.Name)) {
+            $old = [int]$Before.Counts[$group.Name]
+        }
+        if ($group.Count -gt $old) {
+            $newRows += ($group.Group | Sort-Object Y | Select-Object -Last 1)
+        }
+    }
+    $candidates = @(
+        $newRows |
+            Where-Object {
+                $_.Text -notmatch '^(\d{1,2}:\d{2}|今天|昨天|前天)' -and
+                $_.Text -notmatch '^(图片|发送|上传|复制|重新生成|停止生成)'
+            } |
+            Sort-Object Y -Descending
+    )
+    foreach ($candidate in $candidates) {
+        try {
+            $code = ConvertTo-CaptchaCode -RawText $candidate.Text
+            Write-RunLog -Level SUCCESS -Action captcha -Message "外部识图成功：$code" -Data @{
+                raw = $candidate.Text
+                code = $code
+            }
+            return $code
+        }
+        catch {
+        }
+    }
+    return ''
+}
+
 function Get-CodeFromExternal {
     param(
         [Parameter(Mandatory = $true)]$TargetWindow,
@@ -2675,6 +2715,20 @@ function Get-CodeFromExternal {
     )
     $captcha = Get-ConfigValue $script:Config 'Captcha' @{}
     $recognizer = Ensure-RecognizerWindow
+    $recognizerHandle = [IntPtr]$recognizer.Current.NativeWindowHandle
+    if ($null -ne $script:PendingRecognizerBefore -and
+        $script:PendingRecognizerHandle -eq $recognizerHandle) {
+        $lateSnapshot = Get-RecognizerRows -Window $recognizer
+        $lateCode = Get-NewRecognizerCode -Snapshot $lateSnapshot -Before $script:PendingRecognizerBefore
+        if ($lateCode) {
+            $script:PendingRecognizerBefore = $null
+            $script:PendingRecognizerHandle = [IntPtr]::Zero
+            Write-RunLog -Action captcha -Message '已复用上一轮迟到返回的验证码。'
+            return $lateCode
+        }
+        $script:PendingRecognizerBefore = $null
+        $script:PendingRecognizerHandle = [IntPtr]::Zero
+    }
     Save-CaptchaImage -Window $TargetWindow -CaptchaElement $CaptchaElement -Path $ImagePath
     $before = Get-RecognizerRows -Window $recognizer
     $image = [System.Drawing.Image]::FromFile($ImagePath)
@@ -2696,42 +2750,20 @@ function Get-CodeFromExternal {
         Wait-WithControl -Milliseconds 400
     }
     [NativeUi]::KeyTap(0x0D)
-    $timeout = [int](Get-ConfigValue $captcha 'TimeoutSeconds' 90)
+    $timeout = [int](Get-ConfigValue $captcha 'TimeoutSeconds' 120)
     $deadline = (Get-Date).AddSeconds($timeout)
     do {
         Wait-WithControl -Milliseconds 500
         $snapshot = Get-RecognizerRows -Window $recognizer
-        $newRows = @()
-        foreach ($group in @($snapshot.Rows | Group-Object Text)) {
-            $old = 0
-            if ($before.Counts.ContainsKey($group.Name)) {
-                $old = [int]$before.Counts[$group.Name]
-            }
-            if ($group.Count -gt $old) {
-                $newRows += ($group.Group | Sort-Object Y | Select-Object -Last 1)
-            }
-        }
-        $candidates = @(
-            $newRows |
-                Where-Object {
-                    $_.Text -notmatch '^(\d{1,2}:\d{2}|今天|昨天|前天)' -and
-                    $_.Text -notmatch '^(图片|发送|上传|复制|重新生成|停止生成)'
-                } |
-                Sort-Object Y -Descending
-        )
-        foreach ($candidate in $candidates) {
-            try {
-                $code = ConvertTo-CaptchaCode -RawText $candidate.Text
-                Write-RunLog -Level SUCCESS -Action captcha -Message "外部识图成功：$code" -Data @{
-                    raw = $candidate.Text
-                    code = $code
-                }
-                return $code
-            }
-            catch {
-            }
+        $code = Get-NewRecognizerCode -Snapshot $snapshot -Before $before
+        if ($code) {
+            $script:PendingRecognizerBefore = $null
+            $script:PendingRecognizerHandle = [IntPtr]::Zero
+            return $code
         }
     } while ((Get-Date) -lt $deadline)
+    $script:PendingRecognizerBefore = $before
+    $script:PendingRecognizerHandle = $recognizerHandle
     throw "等待外部识图返回验证码超时（$timeout 秒）。"
 }
 
