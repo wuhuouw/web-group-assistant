@@ -1428,18 +1428,24 @@ function Activate-Window {
     if ($handle -eq [IntPtr]::Zero -or -not [NativeUi]::IsWindow($handle)) {
         throw '窗口已关闭或句柄无效。'
     }
-    $loggedWait = $false
-    for ($attempt = 1; $attempt -le 240; $attempt++) {
-        if ([NativeUi]::ForceForeground($handle)) {
-            Wait-WithControl -Milliseconds 500
+    [void][NativeUi]::ShowWindow($handle, 9)
+    [void][NativeUi]::BringWindowToTop($handle)
+    [void][NativeUi]::SetForegroundWindow($handle)
+    for ($attempt = 1; $attempt -le 10; $attempt++) {
+        Wait-WithControl -Milliseconds 120
+        if ([NativeUi]::GetForegroundWindow() -eq $handle) {
+            Wait-WithControl -Milliseconds 200
             return
         }
-        if (-not $loggedWait) {
-            Write-RunLog -Level WARN -Action window -Message '目标窗口当前不在前台，程序正在等待并自动恢复，不会因此退出。'
-            $loggedWait = $true
+        [void][NativeUi]::BringWindowToTop($handle)
+        [void][NativeUi]::SetForegroundWindow($handle)
+        if ($attempt -ge 3) {
+            [NativeUi]::keybd_event(0x12, 0, 0, [UIntPtr]::Zero)
+            [void][NativeUi]::SetForegroundWindow($handle)
+            [NativeUi]::keybd_event(0x12, 0, 0x0002, [UIntPtr]::Zero)
         }
-        Wait-WithControl -Milliseconds 250
     }
+    Write-RunLog -Level WARN -Action window -Message ("目标窗口未能恢复到前台：{0}" -f $Window.Current.Name)
     throw ("无法把目标窗口切到前台：{0}" -f $Window.Current.Name)
 }
 
@@ -1461,7 +1467,8 @@ function Click-PointSafely {
         [Parameter(Mandatory = $true)][int]$Y
     )
     $handle = [IntPtr]$Window.Current.NativeWindowHandle
-    for ($attempt = 1; $attempt -le 120; $attempt++) {
+    $deadline = (Get-Date).AddSeconds(10)
+    for ($attempt = 1; $attempt -le 40 -and (Get-Date) -lt $deadline; $attempt++) {
         Activate-Window -Window $Window
         if ([NativeUi]::PointBelongsToWindow($handle, $X, $Y)) {
             [NativeUi]::LeftClick($X, $Y)
@@ -1510,7 +1517,8 @@ function Click-Element {
         [Parameter(Mandatory = $true)]$Element
     )
     $handle = [IntPtr]$Window.Current.NativeWindowHandle
-    for ($attempt = 1; $attempt -le 120; $attempt++) {
+    $deadline = (Get-Date).AddSeconds(10)
+    for ($attempt = 1; $attempt -le 40 -and (Get-Date) -lt $deadline; $attempt++) {
         Activate-Window -Window $Window
         try {
             $controlType = $Element.Current.ControlType
@@ -1550,7 +1558,7 @@ function Click-Element {
                 }
             }
         }
-        if ($attempt -eq 1 -or ($attempt % 60) -eq 0) {
+        if ($attempt -eq 1 -or ($attempt % 20) -eq 0) {
             Write-RunLog -Level WARN -Action mouse -Message '控件点击受到鼠标移动或窗口切换干扰，正在重新定位并重试。'
         }
         Wait-WithControl -Milliseconds 250
@@ -1873,7 +1881,7 @@ function Navigate-Target {
     $timeout = [int](Get-ConfigValue $browser 'PageLoadTimeoutSeconds' 25)
     $expectedPath = ($Url -split '\?', 2)[0]
     $lastError = ''
-    for ($navigationAttempt = 1; $navigationAttempt -le 5; $navigationAttempt++) {
+    for ($navigationAttempt = 1; $navigationAttempt -le 3; $navigationAttempt++) {
         try {
             $window = Ensure-TargetWindow
             Initialize-TargetWindowLayout -Window $window
@@ -1910,7 +1918,7 @@ function Navigate-Target {
             Wait-WithControl -Milliseconds 1000
         }
     }
-    throw "页面导航重试 5 次后仍失败：$lastError"
+    throw "页面导航重试 3 次后仍失败：$lastError"
 }
 
 function Test-SmallQrCoversControls {
