@@ -44,7 +44,7 @@
     "FailedRetryIntervalSeconds": 35,
     "LikeButtonPattern": "^\\s*点赞\\s*[（(]?\\d*[)）]?\\s*$",
     "LikedButtonPattern": "取消点赞|已点赞|已赞|取消赞",
-    "DuplicateLikeText": "请勿重复点赞",
+    "DuplicateLikeText": "请勿重复点赞|抱歉.*已点过赞|已点过赞|已经点过赞|已经点赞|已赞过|重复点赞",
     "DocumentPreviewPattern": "预览|查看资料|打开资料",
     "DocumentDownloadPattern": "下载",
     "HomeworkOpenPattern": "进入作业|查看作业",

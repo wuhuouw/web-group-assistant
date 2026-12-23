@@ -3119,7 +3119,7 @@ function Run-LikeAction {
     $posting = Get-ConfigValue $script:Config 'Posting' @{}
     $likePattern = [string](Get-ConfigValue $posting 'LikeButtonPattern' '^\s*点赞\s*[（(]?\d*[)）]?\s*$')
     $likedPattern = [string](Get-ConfigValue $posting 'LikedButtonPattern' '取消点赞|已点赞|已赞|取消赞')
-    $duplicateLikeText = [string](Get-ConfigValue $posting 'DuplicateLikeText' '请勿重复点赞')
+    $duplicateLikeText = [string](Get-ConfigValue $posting 'DuplicateLikeText' '请勿重复点赞|抱歉.*已点过赞|已点过赞|已经点过赞|已经点赞|已赞过|重复点赞')
     if ([bool](Get-ConfigValue (Get-ConfigValue $script:Config 'Safety' @{}) 'SkipCompleted' $true) -and
         (Test-LikeCompleted -Url $url)) {
         Write-RunLog -Action like -Message "话题《$title》已完成过点赞，按完成记录跳过。"
@@ -3141,6 +3141,10 @@ function Run-LikeAction {
         return 'MissingLike'
     }
     if ($state.Status -eq 'Liked') {
+        if ($null -ne $state.Alert) {
+            [NativeUi]::KeyTap(0x0D)
+            Wait-WithControl -Milliseconds 500
+        }
         Set-LikeCompleted -Url $url
         Write-RunLog -Level SUCCESS -Action like -Message "话题《$title》已处于已点赞状态，已记录为完成并继续。"
         if (Test-LikeClickedToday -Url $url) {
@@ -3159,6 +3163,13 @@ function Run-LikeAction {
         -LikePattern $likePattern `
         -LikedPattern $likedPattern `
         -DuplicateText $duplicateLikeText
+    if ($null -ne $state.Alert) {
+        [NativeUi]::KeyTap(0x0D)
+        Wait-WithControl -Milliseconds 500
+        Set-LikeCompleted -Url $url
+        Write-RunLog -Level WARN -Action like -Message "话题《$title》提示已经点过赞；不计为新增点赞，继续寻找其他未点赞话题补足。"
+        return 'AlreadyLikedBeforeClick'
+    }
     if ($state.Status -eq 'Liked' -or $state.Count -gt $before) {
         Set-LikeCompleted -Url $url
         Write-RunLog -Level SUCCESS -Action like -Message "话题《$title》点赞成功：$before → $($state.Count)。"
