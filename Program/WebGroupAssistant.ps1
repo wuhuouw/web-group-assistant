@@ -3288,7 +3288,9 @@ function Invoke-CaptchaRefresh {
             if (-not $rectangle.IsEmpty) {
                 $x = [int]($rectangle.X + $rectangle.Width / 2)
                 $y = [int]($rectangle.Y + $rectangle.Height / 2)
-                Click-PointSafely -Window $Window -X $x -Y $y
+                Activate-Window -Window $Window
+                [NativeUi]::LeftClick($x, $y)
+                Start-Sleep -Milliseconds 250
             }
             Wait-WithControl -Milliseconds 1000
         }
@@ -3764,7 +3766,9 @@ function Run-CreateTopicAction {
                     if (-not $captchaRectangle.IsEmpty) {
                         $captchaX = [int]($captchaRectangle.X + $captchaRectangle.Width / 2)
                         $captchaY = [int]($captchaRectangle.Y + $captchaRectangle.Height / 2)
-                        Click-PointSafely -Window $window -X $captchaX -Y $captchaY
+                        Activate-Window -Window $window
+                        [NativeUi]::LeftClick($captchaX, $captchaY)
+                        Start-Sleep -Milliseconds 250
                     }
                     Wait-WithControl -Milliseconds 1000
                 }
