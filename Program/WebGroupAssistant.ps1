@@ -2531,6 +2531,7 @@ function Focus-RecognizerInput {
     $windowRect = $Window.Current.BoundingRectangle
     $browser = Get-ConfigValue $script:Config 'Browser' @{}
     $addressBarId = [string](Get-ConfigValue $browser 'AddressBarAutomationId' 'address_bar')
+    $captcha = Get-ConfigValue $script:Config 'Captcha' @{}
     $candidates = @()
     foreach ($edit in @(Get-Descendants -Root $Window -ControlType ([System.Windows.Automation.ControlType]::Edit))) {
         try {
@@ -2562,7 +2563,21 @@ function Focus-RecognizerInput {
         Click-Element -Window $Window -Element $input.Element
         return
     }
-    $captcha = Get-ConfigValue $script:Config 'Captcha' @{}
+    $placeholderPattern = [string](Get-ConfigValue $captcha 'RecognizerInputPlaceholderPattern' '发消息|按住空格|输入消息|询问|Message|Ask')
+    $placeholder = Find-NamedElement -Window $Window -Pattern $placeholderPattern | Select-Object -Last 1
+    if ($null -ne $placeholder) {
+        try {
+            $rectangle = $placeholder.Element.Current.BoundingRectangle
+            if (-not $rectangle.IsEmpty -and $rectangle.Width -ge 40 -and $rectangle.Height -ge 10) {
+                $x = [int]($rectangle.X + $rectangle.Width / 2)
+                $y = [int]($rectangle.Y + $rectangle.Height / 2)
+                Click-PointSafely -Window $Window -X $x -Y $y
+                return
+            }
+        }
+        catch {
+        }
+    }
     $xPercent = [double](Get-ConfigValue $captcha 'InputXPercent' 50)
     $yPercent = [double](Get-ConfigValue $captcha 'InputYPercent' 88)
     $x = [int]($windowRect.X + $windowRect.Width * $xPercent / 100)
@@ -2580,53 +2595,65 @@ function Save-CaptchaImage {
     if ($rect.IsEmpty -or $rect.Width -lt 40 -or $rect.Height -lt 20) {
         throw '验证码图片区域无效。'
     }
+    try {
+        $scrollItem = $null
+        if ($CaptchaElement.TryGetCurrentPattern(
+            [System.Windows.Automation.ScrollItemPattern]::Pattern,
+            [ref]$scrollItem
+        )) {
+            $scrollItem.ScrollIntoView()
+        }
+        else {
+            [void](Set-DocumentScrollPercent -Window $Window -VerticalPercent 100)
+        }
+    }
+    catch {
+        try {
+            [void](Set-DocumentScrollPercent -Window $Window -VerticalPercent 100)
+        }
+        catch {
+        }
+    }
+    Activate-Window -Window $Window
+    Wait-WithControl -Milliseconds 700
+    $rect = $CaptchaElement.Current.BoundingRectangle
+    if ($rect.IsEmpty -or $rect.Width -lt 40 -or $rect.Height -lt 20) {
+        throw '验证码图片滚动到可见区域后仍无法读取区域。'
+    }
     $margin = 5
     $sourceX = [int]$rect.X - $margin
     $sourceY = [int]$rect.Y - $margin
     $sourceW = [int]($rect.Width + 2 * $margin)
     $sourceH = [int]($rect.Height + 2 * $margin)
-    $handle = [IntPtr]$Window.Current.NativeWindowHandle
-    $windowRect = New-Object NativeUi+RECT
-    if (-not [NativeUi]::GetWindowRect($handle, [ref]$windowRect)) {
-        throw '无法读取目标窗口位置。'
-    }
-    $windowW = $windowRect.Right - $windowRect.Left
-    $windowH = $windowRect.Bottom - $windowRect.Top
-    $windowBitmap = New-Object System.Drawing.Bitmap $windowW, $windowH
-    $graphics = [System.Drawing.Graphics]::FromImage($windowBitmap)
-    $hdc = $graphics.GetHdc()
-    try {
-        if (-not [NativeUi]::PrintWindow($handle, $hdc, 2)) {
-            throw '目标窗口截图失败。'
-        }
-    }
-    finally {
-        $graphics.ReleaseHdc($hdc)
-        $graphics.Dispose()
-    }
-    $localX = $sourceX - $windowRect.Left
-    $localY = $sourceY - $windowRect.Top
     $sourceBitmap = New-Object System.Drawing.Bitmap $sourceW, $sourceH
     $sourceGraphics = [System.Drawing.Graphics]::FromImage($sourceBitmap)
     try {
-        $sourceGraphics.DrawImage(
-            $windowBitmap,
-            (New-Object System.Drawing.Rectangle 0, 0, $sourceW, $sourceH),
-            (New-Object System.Drawing.Rectangle $localX, $localY, $sourceW, $sourceH),
-            [System.Drawing.GraphicsUnit]::Pixel
-        )
+        $sourceGraphics.CopyFromScreen($sourceX, $sourceY, 0, 0, $sourceBitmap.Size)
     }
     finally {
         $sourceGraphics.Dispose()
-        $windowBitmap.Dispose()
     }
     try {
         $gray = New-Object 'int[,]' $sourceW, $sourceH
+        $darkPixels = 0
+        $brightPixels = 0
+        $sampledPixels = 0
         for ($y = 0; $y -lt $sourceH; $y++) {
             for ($x = 0; $x -lt $sourceW; $x++) {
                 $pixel = $sourceBitmap.GetPixel($x, $y)
                 $gray[$x, $y] = [int](0.299 * $pixel.R + 0.587 * $pixel.G + 0.114 * $pixel.B)
+                if ((($x + $y) % 2) -eq 0) {
+                    $sampledPixels++
+                    $sum = [int]$pixel.R + [int]$pixel.G + [int]$pixel.B
+                    if ($sum -le 24) { $darkPixels++ }
+                    if ($sum -ge 741) { $brightPixels++ }
+                }
             }
+        }
+        if ($sampledPixels -gt 0 -and
+            ($darkPixels -ge ($sampledPixels * 0.70) -or
+             $brightPixels -ge ($sampledPixels * 0.995))) {
+            throw '验证码截图区域为纯黑或纯白，已取消识图。'
         }
         $cleaned = New-Object System.Drawing.Bitmap $sourceW, $sourceH
         for ($y = 0; $y -lt $sourceH; $y++) {
