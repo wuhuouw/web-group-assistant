@@ -3027,6 +3027,55 @@ function Get-LikeControlState {
     if ($null -ne $alert) {
         return [pscustomobject]@{ Status = 'Liked'; Count = 0; Element = $null; Alert = $alert }
     }
+    $likedControl = $null
+    $likeControl = $null
+    $likeControlScore = -1
+    foreach ($controlType in @(
+        [System.Windows.Automation.ControlType]::Button,
+        [System.Windows.Automation.ControlType]::Hyperlink
+    )) {
+        foreach ($element in @(Get-Descendants -Root $Window -ControlType $controlType)) {
+            try {
+                $name = ([string]$element.Current.Name).Trim()
+                if (-not $name -or $element.Current.IsOffscreen -or -not $element.Current.IsEnabled) {
+                    continue
+                }
+                if ($name -match $LikedPattern) {
+                    $likedControl = [pscustomobject]@{ Element = $element; Name = $name }
+                    break
+                }
+                if ($name -match $LikePattern) {
+                    $score = if ($name -in @('点赞', '赞')) { 100 } else { 10 }
+                    if ($score -gt $likeControlScore) {
+                        $likeControl = [pscustomobject]@{ Element = $element; Name = $name }
+                        $likeControlScore = $score
+                    }
+                }
+            }
+            catch {
+            }
+        }
+        if ($null -ne $likedControl) {
+            break
+        }
+    }
+    if ($null -ne $likedControl) {
+        $count = 0
+        if ($likedControl.Name -match '(\d+)') {
+            $count = [int]$Matches[1]
+        }
+        return [pscustomobject]@{ Status = 'Liked'; Count = $count; Element = $likedControl.Element; Alert = $null }
+    }
+    if ($null -ne $likeControl) {
+        $count = 0
+        if ($likeControl.Name -match '(\d+)') {
+            $count = [int]$Matches[1]
+        }
+        if (Test-ElementAppearsOrange -Element $likeControl.Element) {
+            return [pscustomobject]@{ Status = 'Liked'; Count = $count; Element = $likeControl.Element; Alert = $null }
+        }
+        return [pscustomobject]@{ Status = 'NotLiked'; Count = $count; Element = $likeControl.Element; Alert = $null }
+    }
     $likedMatch = Find-NamedElement -Window $Window -Pattern $LikedPattern | Select-Object -First 1
     if ($null -ne $likedMatch) {
         $count = 0
