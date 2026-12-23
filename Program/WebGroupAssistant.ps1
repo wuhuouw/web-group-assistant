@@ -2512,6 +2512,13 @@ function Focus-RecognizerInput {
     }
     if ($candidates.Count -gt 0) {
         $input = $candidates | Sort-Object Y -Descending | Select-Object -First 1
+        $rectangle = $input.Element.Current.BoundingRectangle
+        if (-not $rectangle.IsEmpty -and $rectangle.Width -ge 1 -and $rectangle.Height -ge 1) {
+            $x = [int]($rectangle.X + $rectangle.Width / 2)
+            $y = [int]($rectangle.Y + $rectangle.Height / 2)
+            Click-PointSafely -Window $Window -X $x -Y $y
+            return
+        }
         Click-Element -Window $Window -Element $input.Element
         return
     }
